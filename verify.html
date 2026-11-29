@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Confirm your email · Crown</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png"><link rel="icon" type="image/png" sizes="48x48" href="/favicon-48.png"><link rel="apple-touch-icon" href="/favicon-180.png">
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{min-height:100vh;background:#050405;color:#F2EDE4;font-family:'Manrope',system-ui,sans-serif;font-size:15.5px;-webkit-font-smoothing:antialiased;display:grid;place-items:center;padding:24px;
+    background-image:radial-gradient(760px 480px at 50% -6%,rgba(255,45,149,.14),transparent 62%)}
+  .card{width:min(440px,100%);border:1px solid rgba(255,45,149,.22);border-radius:14px;background:linear-gradient(180deg,#140D12,#0E0A0D);padding:36px 30px 30px;text-align:center}
+  .mark{display:flex;justify-content:center;filter:drop-shadow(0 0 10px rgba(255,45,149,.6))}
+  .eyebrow{font-family:'Space Grotesk',sans-serif;font-size:.6rem;letter-spacing:.34em;color:#FF2D95;margin-top:14px}
+  h1{font-family:'Space Grotesk',sans-serif;font-weight:700;font-size:1.5rem;color:#fff;margin:8px 0 10px}
+  p{color:#A99F91;line-height:1.6}
+  .go{display:inline-block;margin-top:22px;padding:12px 24px;border-radius:8px;background:#FF2D95;color:#0D0D11;font-weight:700;text-decoration:none}
+  .go:hover{background:#FF6FB6}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<script>/*urlclean*/try{var _p=location.pathname;if(/\.html$/.test(_p))history.replaceState(null,"",_p.replace(/\.html$/,"")+location.search+location.hash);}catch(e){}</script>
+<main class="card">
+  <div class="mark"><svg width="44" height="37" viewBox="0 0 36 30" fill="none" stroke="#FF2D95" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M4 24 L4 9 L12 16 L18 5 L24 16 L32 9 L32 24 Z"/><line x1="7" y1="28" x2="29" y2="28"/></svg></div>
+  <div class="eyebrow">CROWN</div>
+  <h1 id="h">Confirming your email</h1>
+  <p id="m">One moment.</p>
+  <a class="go hidden" id="go" href="/chat">Open Crown</a>
+</main>
+<script>
+(async function(){
+  const $ = id => document.getElementById(id);
+  const token = new URLSearchParams(location.search).get("token") || "";
+  try{ history.replaceState(null, "", "/verify"); }catch(e){}   /* keep the one-time link out of the address bar and history */
+  const done = (h, m, label) => { $("h").textContent=h; $("m").textContent=m; $("go").textContent=label; $("go").classList.remove("hidden"); };
+  if(!/^[a-f0-9]{64}$/.test(token)) return done("This link is not complete", "Open the newest email from Crown and use its button, or log in and enter the six-digit code instead.", "Open Crown");
+  try{
+    const r = await fetch("/api/verify", { method:"POST", headers:{"Content-Type":"application/json"}, credentials:"include", body:JSON.stringify({ token }) });
+    const d = await r.json().catch(()=>({}));
+    if(r.ok && d.verified) return done("Email confirmed", "Your Crown account is open. You can start right away.", "Open Crown");
+    done("This link has expired", d.message || "Log in to Crown and request a new code.", "Open Crown");
+  }catch(e){ done("We could not reach Crown", "Check your connection and open the link again.", "Open Crown"); }
+})();
+</script>
+<script>try{navigator.sendBeacon?navigator.sendBeacon("/api/beacon?p="+encodeURIComponent(location.pathname)+"&r="+encodeURIComponent((document.referrer||"").slice(0,180))):fetch("/api/beacon?p="+encodeURIComponent(location.pathname)+"&r="+encodeURIComponent((document.referrer||"").slice(0,180)),{keepalive:true});}catch(e){}</script>
+</body>
+</html>

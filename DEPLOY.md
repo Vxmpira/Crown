@@ -127,3 +127,42 @@ that is normal, reasoning models think before they speak.
 Storage lives in /opt/crown-rooms/storage. Back it up before upgrades:
 
     tar czf ~/crown-rooms-backup-$(date +%F).tgz -C /opt/crown-rooms storage
+
+------------------------------------------------------------
+## Security: what protects Crown and how to run the check-up
+
+Sign-up needs a confirmed email. A new account gets a six-digit code (and a
+one-click link) by email and cannot chat, enter a room or pay until it is
+entered. Placeholder addresses (example.com and similar), throwaway inboxes and
+domains that cannot receive mail are refused at the door.
+
+The admin terminal has two locks. /admin is only a login page. The terminal
+itself (admin-app.tpl) is never published to /var/www/crown: server.js hands it
+out at /api/admin/app, and only to an ADMIN_EMAILS account that entered its
+password plus a one-time code emailed to that address. It locks itself after
+12 hours.
+
+Optional settings in /etc/crown/crown.env (defaults shown):
+
+    ADMIN_2FA=on            # set to off to open the terminal with the password alone
+                            # (the escape hatch if the code email is not arriving)
+    ADMIN_HOURS=12          # how long one admin sign-in lasts
+    VERIFY_CODE_MIN=30      # sign-up code lifetime, minutes
+    MAIL_DAILY_CAP=300      # most emails the server sends in a day
+    ANON_DAILY_CAP=150000   # tokens a day shared by all visitors without an account
+    EMAIL_MX_CHECK=on       # refuse sign-ups whose domain cannot receive mail
+    DISPOSABLE_EXTRA=       # more throwaway domains to refuse, comma separated
+
+Before relying on sign-up confirmation, check that SES is out of the sandbox:
+AWS console, SES (us-east-2), Account dashboard. In the sandbox SES only
+delivers to addresses you verified yourself, so customer codes would never
+arrive. The admin terminal's Overview shows a red line if emails are failing,
+and Controls has a switch to turn confirmation off in an emergency.
+
+Check-up and fixes, run on the box:
+
+    cd ~/Crown
+    bash harden-check.sh     # read only: prints PASS / WARN / FAIL
+    bash harden-apply.sh     # applies the lines marked [apply]: file permissions,
+                             # nginx security headers, nightly database backup,
+                             # automatic security updates

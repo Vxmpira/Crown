@@ -621,6 +621,30 @@
   </div>
 </div>
 
+<!-- EMAIL CONFIRMATION MODAL -->
+<div class="modal-bg" id="verifyModal">
+  <div class="modal">
+    <button class="close" onclick="closeVerify()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+    <svg class="mcrown" viewBox="0 0 36 30" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" style="filter:drop-shadow(0 0 7px rgba(255,45,149,.5))"><path d="M4 24 L4 9 L12 16 L18 5 L24 16 L32 9 L32 24 Z"/><line x1="7" y1="28" x2="29" y2="28"/></svg>
+    <div class="eyebrow">One last step</div>
+    <h3 class="gold-text">Confirm your email</h3>
+    <p class="msub" id="vf-sub">We sent a six-digit code to your inbox.</p>
+
+    <div id="vf-code">
+      <div class="field" id="vf-field"><label>Six-digit code</label><input id="vf-input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" style="text-align:center;letter-spacing:.4em;font-size:1.3rem" onkeydown="if(event.key==='Enter')submitVerify()"><div class="err" id="vf-err">That code is not right.</div></div>
+      <button class="btn btn-gold" id="vf-btn" onclick="submitVerify()">Confirm and continue →</button>
+      <div class="switch">No email? <a onclick="resendVerify()">Send a new code</a> · <a onclick="showVerifyEmail(true)">Wrong address?</a></div>
+      <div class="mnote">The code works for 30 minutes. Check spam if it has not arrived. The email also carries a one-click link.</div>
+    </div>
+
+    <div id="vf-change" style="display:none">
+      <div class="field" id="vf-efield"><label>Correct email address</label><input id="vf-email" type="email" autocomplete="email" placeholder="you@example.com" onkeydown="if(event.key==='Enter')changeVerifyEmail()"><div class="err" id="vf-eerr">Enter a valid email address.</div></div>
+      <button class="btn btn-gold" onclick="changeVerifyEmail()">Send the code here →</button>
+      <div class="switch"><a onclick="showVerifyEmail(false)">Back to the code</a></div>
+    </div>
+  </div>
+</div>
+
 <!-- NEW PROJECT MODAL -->
 <div class="modal-bg" id="nameModal">
   <div class="modal" style="max-width:380px">
@@ -774,7 +798,7 @@ async function refreshMe(){
     const r = await fetch("/api/me", { credentials:"include" });
     const d = await r.json().catch(()=>({}));
     if(d && d.user){
-      S.account={username:d.user.username,email:d.user.email,avatar:d.user.avatar||null}; S.tier=d.user.tier; S.tokensUsed=d.user.tokensUsed||0; S.freeLimit=d.user.limit||S.freeLimit; S.topupTokens=d.user.topupTokens||0; S.floor=!!d.user.floor; try{ localStorage.setItem("crown_me", JSON.stringify({account:S.account,tier:S.tier,tokensUsed:S.tokensUsed,freeLimit:S.freeLimit,topupTokens:S.topupTokens,floor:S.floor})); }catch(e){} if(S.room && ROOMS[S.room] && ROOMS[S.room].floor && !S.floor) S.room="crown";
+      S.account={username:d.user.username,email:d.user.email,avatar:d.user.avatar||null}; S.tier=d.user.tier; S.tokensUsed=d.user.tokensUsed||0; S.freeLimit=d.user.limit||S.freeLimit; S.topupTokens=d.user.topupTokens||0; S.floor=!!d.user.floor; S.needsVerify=!!d.user.needsVerify; if(S.needsVerify && !window._verifyAsked){ window._verifyAsked=true; setTimeout(()=>{ if(S.needsVerify && !$("verifyModal").classList.contains("show")) openVerify(); }, 600); } try{ localStorage.setItem("crown_me", JSON.stringify({account:S.account,tier:S.tier,tokensUsed:S.tokensUsed,freeLimit:S.freeLimit,topupTokens:S.topupTokens,floor:S.floor})); }catch(e){} if(S.room && ROOMS[S.room] && ROOMS[S.room].floor && !S.floor) S.room="crown";
       await loadWorkspace();   // pull this user's saved chats + projects
     } else {
       S.account=null; S.tier="free"; try{ localStorage.removeItem("crown_me"); }catch(e){} render();
@@ -1313,9 +1337,65 @@ async function submitSignup(){
     toast(d.message || "Couldn't create your account"); return;
   }
   S.account={username:u,email:em,avatar:(d.user&&d.user.avatar)||null}; S.tier="free"; S.freeLimit=d.user?.limit||S.freeLimit;
+  S.needsVerify = !!(d.verify && d.verify.required);
   closeUpgrade(); render();
+  if(S.needsVerify){ openVerify("checkout", d.verify.sent===false); return; }   // confirm the inbox first, then on to checkout
   startCheckout(); // account created (and signed in) → continue to secure Stripe checkout for Pro
 }
+
+/* ===== email confirmation ===== */
+let _afterVerify = null;
+function openVerify(after, sendFailed){
+  if(after) _afterVerify = after;
+  showVerifyEmail(false);
+  $("vf-sub").textContent = sendFailed
+    ? "We could not send the code just now. Wait a minute, then press Send a new code."
+    : "We sent a six-digit code to " + ((S.account && S.account.email) || "your inbox") + ". Enter it to open your account.";
+  $("vf-field").classList.remove("bad"); $("vf-input").value="";
+  $("verifyModal").classList.add("show"); setTimeout(()=>$("vf-input").focus(),60);
+}
+function closeVerify(){ $("verifyModal").classList.remove("show"); }
+function showVerifyEmail(on){ $("vf-change").style.display = on ? "" : "none"; $("vf-code").style.display = on ? "none" : ""; if(on){ $("vf-efield").classList.remove("bad"); setTimeout(()=>$("vf-email").focus(),60); } }
+async function submitVerify(){
+  const code = $("vf-input").value.replace(/\D/g,"");
+  if(code.length!==6){ $("vf-err").textContent="Enter the six digits from the email."; $("vf-field").classList.add("bad"); return; }
+  $("vf-btn").disabled=true;
+  const { ok:good, d } = await apiPost("/api/verify", { code });
+  $("vf-btn").disabled=false;
+  if(!good){ $("vf-err").textContent = d.message || "That code is not right."; $("vf-field").classList.add("bad"); return; }
+  S.needsVerify=false; closeVerify(); toast("👑 Email confirmed. Welcome to Crown");
+  const next=_afterVerify; _afterVerify=null;
+  await refreshMe();
+  if(next==="checkout") startCheckout();
+}
+async function resendVerify(){
+  const { d } = await apiPost("/api/verify/send", {});
+  if(d.verified){ S.needsVerify=false; closeVerify(); await refreshMe(); return; }
+  toast(d.message || "A new code is on its way.");
+}
+async function changeVerifyEmail(){
+  const em = $("vf-email").value.trim().toLowerCase();
+  if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)){ $("vf-eerr").textContent="Enter a valid email address."; $("vf-efield").classList.add("bad"); return; }
+  const { ok:good, d } = await apiPost("/api/verify/email", { email:em });
+  if(!good){ $("vf-eerr").textContent = d.message || "That address could not be used."; $("vf-efield").classList.add("bad"); return; }
+  if(S.account) S.account.email = em;
+  showVerifyEmail(false); $("vf-sub").textContent = "We sent a six-digit code to " + em + ". Enter it to open your account.";
+  toast(d.sent===false ? "Saved, but the email did not send. Try Send a new code in a minute." : "Code sent to " + em);
+}
+/* any request refused for an unconfirmed address opens the confirmation step, wherever it came from */
+(function(){
+  const _f = window.fetch;
+  window.fetch = async function(){
+    const r = await _f.apply(this, arguments);
+    try{
+      if(r.status===403 && String(arguments[0]||"").indexOf("/api/")>=0){
+        const d = await r.clone().json().catch(()=>null);
+        if(d && d.error==="verify_required"){ S.needsVerify=true; openVerify(); }
+      }
+    }catch(e){}
+    return r;
+  };
+})();
 
 /* ===== login (existing users) ===== */
 function setURL(p){ try{ history.replaceState({}, "", p); }catch(e){} }
@@ -1662,7 +1742,7 @@ async function roomReply(c, lastText, roomImgs){
       const res = await fetch("/api/room-chat", { method:"POST", headers:{"Content-Type":"application/json"}, credentials:"include", body:JSON.stringify(body) });
       const d = await res.json().catch(()=>({}));
       if(res.status===402){ const e=new Error(d.message||"Limit reached"); e.code=(d.error==="topup_required")?"topup":"limit"; throw e; }
-      if(res.status===403){ const e=new Error(d.message||"The Rooms are a Crowned feature."); e.code="crowned"; throw e; }
+      if(res.status===403){ const e=new Error(d.message||"The Rooms are a Crowned feature."); e.code=(d.error==="verify_required")?"verify":"crowned"; throw e; }
       if(res.status===429){ const e=new Error(d.message||"You're going a bit fast. Give it a moment."); e.code="rate"; throw e; }
       if(!res.ok) throw new Error(d.message || ("The room did not answer ("+res.status+")"));
       reply = d.text || "\u2026"; usage = d.usage || null;
@@ -1688,6 +1768,7 @@ async function roomReply(c, lastText, roomImgs){
     if(err.code==="limit"){ c.messages.push({role:"assistant",room:slug,content:"\ud83d\udc51 "+err.message}); render(); openTopup(); }
     else if(err.code==="topup"){ c.messages.push({role:"assistant",room:slug,content:"\ud83d\udc51 "+err.message}); render(); openTopup(); }
     else if(err.code==="crowned"){ c.messages.push({role:"assistant",room:slug,content:"\ud83d\udc51 "+err.message}); render(); openUpgrade(); }
+    else if(err.code==="verify"){ c.messages.push({role:"assistant",room:slug,content:"\ud83d\udc51 "+err.message}); render(); }
     else if(err.code==="rate"){ c.messages.push({role:"assistant",room:slug,content:err.message}); render(); }
     else { c.messages.push({role:"assistant",room:slug,content:"\u26a0\ufe0f "+(err.message||"The room engine is not responding.")}); render(); }
   }finally{ busy=false; $("send").disabled=false; renderHead(); $("input").focus(); }

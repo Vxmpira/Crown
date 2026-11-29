@@ -4,352 +4,99 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
 <title>Crown Admin</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Manrope:wght@400;500;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Manrope:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png"><link rel="icon" type="image/png" sizes="48x48" href="/favicon-48.png"><link rel="icon" type="image/png" sizes="96x96" href="/favicon-96.png"><link rel="apple-touch-icon" href="/favicon-180.png">
 <style>
-  :root{
-    --black:#000000;--panel:#100D08;--panel2:#15110A;
-    --bone:#F0EBDF;--white:#FFFFFF;--muted:#B6AD99;--faint:#8B816D;
-    --bronze:#C81E73;--gold:#FF2D95;--bright:#FF6FB6;--pink:#FF2D95;
-    --green:#58B88A;--red:#C0445A;
-    --rule:rgba(255,45,149,.25);--rule2:rgba(255,45,149,.55);--soft:rgba(255,45,149,.10);
-    --serif:'Space Grotesk',sans-serif;--sans:'Manrope',system-ui,sans-serif;--mono:'JetBrains Mono',monospace;
-  }
+  :root{--bg:#050405;--panel:#0E0A0D;--panel2:#140D12;--ink:#F2EDE4;--white:#fff;--muted:#A99F91;--faint:#7A7165;--pink:#FF2D95;--pink2:#FF6FB6;--line:rgba(255,45,149,.22);--line2:rgba(255,45,149,.5);--red:#E0566C;
+    --head:'Space Grotesk',sans-serif;--sans:'Manrope',system-ui,sans-serif;--mono:'JetBrains Mono',monospace}
   *{box-sizing:border-box;margin:0;padding:0}
-  body{background:var(--black);color:var(--bone);font-family:var(--sans);font-size:15px;min-height:100vh;-webkit-font-smoothing:antialiased;
-    background-image:radial-gradient(120% 70% at 50% -12%,rgba(255,45,149,.08),transparent 55%)}
-  a{color:var(--gold);text-decoration:none}
-  .wrap{max-width:1200px;margin:0 auto;padding:22px 20px 60px}
-  .gilt{background:linear-gradient(170deg,var(--bright) 8%,var(--gold) 45%,var(--bronze) 80%);-webkit-background-clip:text;background-clip:text;color:transparent}
-
-  header{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:22px;flex-wrap:wrap;
-    border-bottom:1px solid var(--rule);padding-bottom:14px}
-  .brand{display:flex;align-items:center;gap:11px}
-  .brand h1{font-family:var(--serif);font-weight:700;font-size:1.25rem;letter-spacing:.04em;color:var(--white)}
-  .brand .sub{font-family:var(--serif);font-weight:500;font-size:.56rem;letter-spacing:.38em;color:var(--gold);margin-top:2px}
-  .hbtns{display:flex;gap:9px;align-items:center}
-  .btn{font-family:var(--sans);font-weight:600;font-size:.84rem;border-radius:4px;padding:8px 15px;cursor:pointer;
-    border:1px solid var(--rule2);background:transparent;color:var(--bone);transition:border-color .2s,color .2s}
-  .btn:hover{border-color:var(--bright);color:var(--bright)}
-  .btn.gold{color:#0D0D11;border:1px solid var(--bright);background:linear-gradient(175deg,var(--bright),var(--gold) 55%,var(--bronze))}
-  .btn.gold:hover{color:#0D0D11;filter:brightness(1.06)}
-
-  .label{font-family:var(--serif);font-weight:500;font-size:.68rem;letter-spacing:.3em;text-transform:uppercase;color:var(--gold);margin:28px 0 11px;display:flex;align-items:center;gap:10px}
-  .label:first-of-type{margin-top:4px}
-  .label::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--rule),transparent)}
-  .label small{font-family:var(--sans);font-weight:500;font-size:.72rem;letter-spacing:.03em;text-transform:none;color:var(--faint)}
-
-  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:10px}
-  .tile{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--soft);padding:12px 14px}
-  .tile .lbl{font-size:.76rem;color:var(--muted);display:flex;align-items:center;gap:7px}
-  .dot{width:8px;height:8px;transform:rotate(45deg);flex:none}
-  .dot.ok{background:var(--green)}
-  .dot.off{background:var(--red)}
-  .tile .st{font-family:var(--serif);font-weight:700;font-size:.92rem;margin-top:6px;letter-spacing:.04em;color:var(--white)}
-
-  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}
-  .stat{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--soft);padding:15px 16px}
-  .stat .n{font-family:var(--serif);font-weight:700;font-size:1.7rem;line-height:1;color:var(--white)}
-  .stat .n.g{background:linear-gradient(170deg,var(--bright),var(--gold) 55%,var(--bronze));-webkit-background-clip:text;background-clip:text;color:transparent}
-  .stat .c{font-size:.72rem;color:var(--muted);margin-top:8px;letter-spacing:.06em;text-transform:uppercase}
-
-  .cols{display:grid;grid-template-columns:1.25fr 1fr;gap:12px}
-  @media(max-width:900px){.cols{grid-template-columns:1fr}}
-  .card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--soft);padding:16px}
-  .card h4{font-family:var(--serif);font-weight:500;font-size:.62rem;letter-spacing:.26em;text-transform:uppercase;color:var(--faint);margin-bottom:12px}
-  .chart{width:100%;height:auto;display:block}
-  .legend{display:flex;gap:16px;margin-top:8px;font-size:.74rem;color:var(--muted)}
-  .legend i{display:inline-block;width:9px;height:9px;transform:rotate(45deg);margin-right:6px}
-
-  .mini{width:100%;border-collapse:collapse;font-size:.85rem}
-  .mini td{padding:7px 2px;border-bottom:1px solid var(--soft)}
-  .mini tr:last-child td{border-bottom:none}
-  .mini td.k{color:var(--bone)}
-  .mini td.v{text-align:right;color:var(--gold);font-family:var(--mono);font-size:.78rem}
-  .bar{height:7px;background:rgba(240,235,223,.07);margin-top:5px;position:relative}
-  .bar i{position:absolute;inset:0 auto 0 0;background:linear-gradient(90deg,var(--bronze),var(--gold),var(--bright))}
-
-  .rev{border:1px solid var(--rule);position:relative;padding:20px 22px;background:linear-gradient(180deg,var(--panel2),var(--panel));display:flex;flex-wrap:wrap;gap:28px;align-items:flex-end}
-  .rev::after{content:"";position:absolute;inset:5px;border:1px solid rgba(255,45,149,.14);pointer-events:none}
-  .rev .biglbl{font-family:var(--serif);font-size:.58rem;letter-spacing:.3em;text-transform:uppercase;color:var(--faint);margin-bottom:7px}
-  .rev .big{font-family:var(--serif);font-weight:700;font-size:2.3rem;line-height:1}
-  .rev .side{font-size:.88rem;color:var(--bone)}
-  .rev .side span{color:var(--muted)}
-  .note{font-size:.76rem;color:var(--faint);margin-top:9px;line-height:1.5;max-width:90ch}
-
-  .tablewrap{border:1px solid var(--rule);background:var(--panel);overflow-x:auto}
-  table.main{width:100%;border-collapse:collapse;font-size:.88rem;min-width:720px}
-  table.main th,table.main td{text-align:left;padding:11px 14px;border-bottom:1px solid var(--soft)}
-  table.main th{font-family:var(--serif);font-weight:500;font-size:.58rem;letter-spacing:.22em;text-transform:uppercase;color:var(--faint);background:rgba(6,5,4,.6)}
-  table.main tbody tr:last-child td{border-bottom:none}
-  table.main tbody tr:hover{background:rgba(255,45,149,.04)}
-  td.email{color:var(--muted);font-size:.84rem}
-  td.num{font-family:var(--mono);font-size:.78rem;color:var(--muted)}
-  .badge{font-family:var(--serif);font-weight:500;font-size:.56rem;letter-spacing:.22em;padding:4px 9px;display:inline-block}
-  .badge.pro{background:linear-gradient(170deg,var(--bright),var(--gold) 60%,var(--bronze));color:#0D0D11}
-  .badge.free{color:var(--muted);border:1px solid var(--soft)}
-  .badge.floor{color:var(--pink);border:1px solid rgba(255,45,149,.4);margin-left:6px}
-  .search{width:100%;max-width:300px;background:var(--black);border:1px solid var(--rule);color:var(--bone);font-family:var(--sans);font-size:.86rem;padding:9px 12px;outline:none;margin-bottom:11px;border-radius:3px}
-  .search:focus{border-color:var(--bright)}
-  .xdel{font-family:var(--sans);font-size:.72rem;font-weight:600;letter-spacing:.04em;padding:5px 10px;border-radius:3px;cursor:pointer;
-    border:1px solid var(--soft);background:transparent;color:var(--faint);transition:color .2s,border-color .2s}
-  .xdel:hover{color:var(--red, #C0445A);border-color:rgba(192,68,90,.5)}
-  .xdel.arm{color:#fff;background:rgba(192,68,90,.25);border-color:rgba(192,68,90,.7)}
-  .xdel:disabled{opacity:.5;cursor:wait}
-
-  /* ---- gate ---- */
-  .gate{max-width:420px;margin:11vh auto 0;border:1px solid var(--rule);position:relative;
-    background:linear-gradient(180deg,var(--panel2),var(--panel));padding:34px 30px;text-align:center}
-  .gate::after{content:"";position:absolute;inset:6px;border:1px solid rgba(255,45,149,.16);pointer-events:none}
-  .gate .corn{position:absolute;width:14px;height:14px;border:1px solid var(--bright)}
-  .gate .c1{top:-5px;left:-5px;border-right:0;border-bottom:0}.gate .c2{top:-5px;right:-5px;border-left:0;border-bottom:0}
-  .gate .c3{bottom:-5px;left:-5px;border-right:0;border-top:0}.gate .c4{bottom:-5px;right:-5px;border-left:0;border-top:0}
-  .gate h2{font-family:var(--serif);font-weight:700;font-size:1.3rem;margin:12px 0 4px;color:var(--white);letter-spacing:.02em}
-  .gate p{color:var(--muted);font-size:.88rem;line-height:1.55;margin-bottom:16px}
-  .field{text-align:left;margin-top:11px}
-  .field label{display:block;font-family:var(--serif);font-size:.56rem;letter-spacing:.26em;text-transform:uppercase;color:var(--faint);margin-bottom:6px}
-  .field input{width:100%;background:var(--black);border:1px solid var(--rule);padding:10px 12px;color:var(--bone);font-size:.9rem;outline:none;border-radius:3px}
-  .field input:focus{border-color:var(--bright)}
-  .gate .btn{width:100%;margin-top:16px;padding:11px}
-  .gerr{color:var(--pink);font-size:.8rem;margin-top:11px;min-height:1em}
+  body{min-height:100vh;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:15px;-webkit-font-smoothing:antialiased;display:grid;place-items:center;padding:24px;
+    background-image:radial-gradient(760px 480px at 50% -6%,rgba(255,45,149,.14),transparent 62%),radial-gradient(600px 420px at 50% 112%,rgba(200,30,115,.10),transparent 60%)}
+  .door{width:min(420px,100%);border:1px solid var(--line);border-radius:14px;background:linear-gradient(180deg,var(--panel2),var(--panel));padding:34px 30px 26px;position:relative}
+  .door::before{content:"";position:absolute;left:28px;right:28px;top:-1px;height:1px;background:linear-gradient(90deg,transparent,var(--pink),transparent)}
+  .mark{display:flex;justify-content:center;filter:drop-shadow(0 0 10px rgba(255,45,149,.6))}
+  .eyebrow{text-align:center;font-family:var(--head);font-size:.6rem;letter-spacing:.34em;color:var(--pink);margin-top:14px}
+  h1{text-align:center;font-family:var(--head);font-weight:700;font-size:1.45rem;color:var(--white);margin:6px 0 6px}
+  .sub{text-align:center;color:var(--muted);font-size:.9rem;line-height:1.55;margin-bottom:20px;min-height:2.8em}
+  label{display:block;font-family:var(--head);font-size:.6rem;letter-spacing:.24em;text-transform:uppercase;color:var(--faint);margin:14px 0 6px}
+  input{width:100%;background:#000;border:1px solid var(--line);padding:11px 13px;color:var(--ink);font-family:var(--sans);font-size:.95rem;outline:none;border-radius:8px}
+  input:focus{border-color:var(--pink2)}
+  input.code{font-family:var(--mono);font-size:1.6rem;letter-spacing:.42em;text-align:center;padding:13px 0 13px .42em}
+  .go{width:100%;margin-top:20px;padding:12px;border-radius:8px;border:1px solid var(--pink);background:var(--pink);color:#0D0D11;font-family:var(--sans);font-weight:700;font-size:.95rem;cursor:pointer}
+  .go:hover{background:var(--pink2);border-color:var(--pink2)}
+  .go:disabled{opacity:.55;cursor:wait}
+  .err{color:var(--red);font-size:.86rem;min-height:1.3em;margin-top:12px;text-align:center}
+  .links{display:flex;justify-content:space-between;margin-top:16px;font-size:.84rem}
+  .links a,.links button{color:var(--muted);text-decoration:none;background:none;border:0;font:inherit;cursor:pointer}
+  .links a:hover,.links button:hover{color:var(--pink2)}
   .hidden{display:none}
-  .loading{color:var(--faint);font-size:.84rem;padding:40px 0;text-align:center}
+  .foot{text-align:center;color:var(--faint);font-size:.76rem;margin-top:18px;line-height:1.5}
 </style>
 </head>
 <body>
 <script>/*urlclean*/try{var _p=location.pathname;if(/\.html$/.test(_p))history.replaceState(null,"",_p.replace(/\.html$/,"")+location.search+location.hash);}catch(e){}</script>
 
-<div class="wrap">
-  <header>
-    <div class="brand">
-      <svg width="30" height="25" viewBox="0 0 36 30" fill="none" stroke="#FF2D95" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"><path d="M4 24 L4 9 L12 16 L18 5 L24 16 L32 9 L32 24 Z"/><line x1="7" y1="28" x2="29" y2="28"/></svg>
-      <div>
-        <h1>Crown Admin</h1>
-        <div class="sub">BLACKCROWN INTELLIGENCE &#183; CONSOLE</div>
-      </div>
-    </div>
-    <div class="hbtns">
-      <a class="btn" href="/chat">Back to Crown</a>
-      <button class="btn hidden" id="refreshBtn" onclick="load()">Refresh</button>
-      <button class="btn hidden" id="outBtn" onclick="signOut()">Sign out</button>
-    </div>
-  </header>
+<main class="door">
+  <div class="mark"><svg width="44" height="37" viewBox="0 0 36 30" fill="none" stroke="#FF2D95" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M4 24 L4 9 L12 16 L18 5 L24 16 L32 9 L32 24 Z"/><line x1="7" y1="28" x2="29" y2="28"/></svg></div>
+  <div class="eyebrow">BLACKCROWN INTELLIGENCE</div>
+  <h1>Admin Terminal</h1>
+  <p class="sub" id="sub">Private. Sign in with the administrator account.</p>
 
-  <!-- gate -->
-  <div class="gate hidden" id="gate">
-    <span class="corn c1"></span><span class="corn c2"></span><span class="corn c3"></span><span class="corn c4"></span>
-    <svg width="40" height="33" viewBox="0 0 36 30" fill="none" stroke="#FF2D95" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M4 24 L4 9 L12 16 L18 5 L24 16 L32 9 L32 24 Z"/><line x1="7" y1="28" x2="29" y2="28"/></svg>
-    <h2>The Owner's Door</h2>
-    <p id="gateMsg">This console is private. Sign in with the administrator account.</p>
-    <div class="field"><label>Email</label><input id="gEmail" type="email" autocomplete="email"></div>
-    <div class="field"><label>Password</label><input id="gPass" type="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')gateLogin()"></div>
-    <button class="btn gold" onclick="gateLogin()">Enter the console</button>
-    <div class="gerr" id="gErr"></div>
-  </div>
+  <form id="step1" onsubmit="return signIn(event)">
+    <label for="em">Email</label><input id="em" type="email" autocomplete="username" required>
+    <label for="pw">Password</label><input id="pw" type="password" autocomplete="current-password" required>
+    <button class="go" id="b1" type="submit">Continue</button>
+  </form>
 
-  <div class="loading hidden" id="loading">Opening the ledgers&hellip;</div>
+  <form id="step2" class="hidden" onsubmit="return sendCode(event)">
+    <label for="cd">Six-digit code</label><input id="cd" class="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required>
+    <button class="go" id="b2" type="submit">Open the terminal</button>
+    <div class="links"><button type="button" onclick="restart()">Start over</button><span></span></div>
+  </form>
 
-  <!-- dashboard -->
-  <div id="dash" class="hidden">
-    <div class="label">System status</div>
-    <div class="tiles" id="tiles"></div>
-
-    <div class="label">Traffic <small id="trafNote">first-party beacon, bot-filtered, daily-hashed IPs</small></div>
-    <div class="stats" id="trafStats"></div>
-    <div class="cols" style="margin-top:10px">
-      <div class="card"><h4>Views and visitors, last 14 days</h4><svg class="chart" id="trafChart" viewBox="0 0 560 150" preserveAspectRatio="none"></svg>
-        <div class="legend"><span><i style="background:var(--gold)"></i>Page views</span><span><i style="background:var(--bright)"></i>Unique visitors</span></div></div>
-      <div class="card"><h4>Top pages &#183; 30 days</h4><table class="mini" id="topPaths"></table>
-        <h4 style="margin-top:16px">Referrers &#183; 30 days</h4><table class="mini" id="topRefs"></table></div>
-    </div>
-
-    <div class="label">Product usage <small>metered token spend, straight from the ledger</small></div>
-    <div class="stats" id="useStats"></div>
-    <div class="cols" style="margin-top:10px">
-      <div class="card"><h4>Token spend, last 14 days</h4><svg class="chart" id="useChart" viewBox="0 0 560 130" preserveAspectRatio="none"></svg></div>
-      <div class="card"><h4>By room &#183; 30 days</h4><div id="byRoom"></div></div>
-    </div>
-
-    <div class="label">Revenue</div>
-    <div class="rev" id="rev"></div>
-    <div class="cols" style="margin-top:10px">
-      <div class="card"><h4>Stripe receipts &#183; recent</h4><table class="mini" id="payRecent"></table></div>
-      <div class="card"><h4>Receipts by product &#183; 30 days</h4><table class="mini" id="payKinds"></table>
-        <p class="note">Receipts are recorded from signed Stripe webhooks at the moment payment clears. MRR is estimated from active Crowned accounts; the Stripe dashboard stays the source of truth for refunds and proration.</p></div>
-    </div>
-
-    <div class="label">Accounts <small id="acctCount"></small></div>
-    <input class="search" id="filter" placeholder="Filter by username or email&hellip;" oninput="renderUsers()">
-    <div class="tablewrap"><table class="main">
-      <thead><tr><th>Username</th><th>Email</th><th>Signed up</th><th>Status</th><th>Tokens used</th><th>Credit</th><th></th></tr></thead>
-      <tbody id="userRows"></tbody>
-    </table></div>
-  </div>
-</div>
+  <div class="err" id="err" role="alert"></div>
+  <div class="links" id="back"><a href="/chat">Back to Crown</a><span></span></div>
+  <p class="foot">Every sign-in here is recorded.</p>
+</main>
 
 <script>
 const $ = id => document.getElementById(id);
-let DATA = null, USERS = [];
-const fmt = n => (n||0).toLocaleString();
-const money = c => "$" + ((c||0)/100).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
-const credit = t => "$" + ((t||0)/50000).toLocaleString(undefined,{maximumFractionDigits:2});
-const esc = s => String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const ROOMNAMES = {"console":"Crown Console","room:unfiltered":"Room I &#183; Unfiltered","room:deep-logic":"Room II &#183; Deep-Logic","room:visual-analysis":"Room III &#183; Visual","room:creativity":"Room IV &#183; Creativity","room:the-floor":"Room V &#183; The Floor"};
-
-async function me(){ try{ const r=await fetch("/api/me",{credentials:"include"}); const j=await r.json(); return j.user||null; }catch(e){ return null; } }
-
-async function boot(){
-  if(location.hash==="#demo"){ DATA=demoData(); show(); return; }
-  const u = await me();
-  if(!u){ gate("This console is private. Sign in with the administrator account."); return; }
-  if(!u.admin){ gate("Signed in as "+esc(u.username)+", which is not an administrator account. Sign in with the owner account."); return; }
-  load();
+async function post(path, body){
+  const r = await fetch(path, { method:"POST", headers:{"Content-Type":"application/json"}, credentials:"include", body:JSON.stringify(body||{}) });
+  const d = await r.json().catch(()=>({}));
+  return { ok:r.ok, d };
 }
-function gate(msg){ $("gateMsg").innerHTML=msg; $("gate").classList.remove("hidden"); $("dash").classList.add("hidden"); $("loading").classList.add("hidden"); $("refreshBtn").classList.add("hidden"); $("outBtn").classList.add("hidden"); }
-
-async function gateLogin(){
-  $("gErr").textContent="";
+function enter(){ location.replace("/api/admin/app"); }
+function restart(){ $("step2").classList.add("hidden"); $("step1").classList.remove("hidden"); $("back").classList.remove("hidden"); $("err").textContent=""; $("pw").value=""; $("cd").value="";
+  $("sub").textContent="Private. Sign in with the administrator account."; $("em").focus(); }
+async function signIn(e){
+  e.preventDefault(); $("err").textContent=""; $("b1").disabled=true;
   try{
-    const r = await fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"include",
-      body:JSON.stringify({email:$("gEmail").value.trim(),password:$("gPass").value})});
-    const j = await r.json();
-    if(!r.ok){ $("gErr").textContent=j.message||"Login failed."; return; }
-    if(!j.user || !j.user.admin){ $("gErr").textContent="That account is not an administrator."; return; }
-    $("gate").classList.add("hidden"); load();
-  }catch(e){ $("gErr").textContent="Could not reach the server."; }
+    const { ok, d } = await post("/api/admin/login", { email:$("em").value.trim(), password:$("pw").value });
+    if(!ok){ $("err").textContent = d.message || "Sign-in failed."; return false; }
+    if(d.step==="done"){ enter(); return false; }
+    $("step1").classList.add("hidden"); $("back").classList.add("hidden"); $("step2").classList.remove("hidden");
+    $("sub").textContent = "A sign-in code was emailed to " + (d.to || "the administrator address") + ". It works for 10 minutes."; $("cd").focus();
+  }catch(x){ $("err").textContent="Could not reach the server."; }
+  finally{ $("b1").disabled=false; }
+  return false;
 }
-async function signOut(){ try{ await fetch("/api/logout",{method:"POST",credentials:"include"}); }catch(e){} location.reload(); }
-
-async function load(){
-  $("loading").classList.remove("hidden"); $("dash").classList.add("hidden");
+async function sendCode(e){
+  e.preventDefault(); $("err").textContent=""; $("b2").disabled=true;
   try{
-    const r = await fetch("/api/admin/overview",{credentials:"include"});
-    if(r.status===401){ gate("This console is private. Sign in with the administrator account."); return; }
-    if(r.status===403){ gate("That account is not an administrator. Sign in with the owner account."); return; }
-    DATA = await r.json(); show();
-  }catch(e){ gate("Could not reach the server. Is the backend running?"); }
+    const { ok, d } = await post("/api/admin/verify", { code:$("cd").value.trim() });
+    if(!ok){ $("err").textContent = d.message || "That code did not work."; $("cd").select(); return false; }
+    enter();
+  }catch(x){ $("err").textContent="Could not reach the server."; }
+  finally{ $("b2").disabled=false; }
+  return false;
 }
-
-function show(){
-  $("loading").classList.add("hidden"); $("gate").classList.add("hidden");
-  $("dash").classList.remove("hidden"); $("refreshBtn").classList.remove("hidden"); $("outBtn").classList.remove("hidden");
-  const d = DATA;
-
-  // status
-  const S = d.statuses||{};
-  const TL = [["Anthropic API",S.anthropic],["Room engine",S.rooms],["Korvus feed",S.floorFeed],["Stripe",S.stripe],["Image gen",S.images],["Email",S.email],["Database",S.db]];
-  $("tiles").innerHTML = TL.map(([l,ok])=>`<div class="tile"><div class="lbl"><span class="dot ${ok?"ok":"off"}"></span>${l}</div><div class="st">${ok?"ONLINE":"OFFLINE"}</div></div>`).join("");
-
-  // traffic
-  const t = d.traffic||{today:{},d7:{},d30:{},series:[],topPaths:[],topRefs:[]};
-  $("trafStats").innerHTML = [
-    [t.today.views,"Views today"],[t.today.uniques,"Visitors today"],
-    [t.d7.views,"Views &#183; 7 days"],[t.d30.views,"Views &#183; 30 days"],[t.d30.uniques,"Visitors &#183; 30 days"]
-  ].map(([n,c],i)=>`<div class="stat"><div class="n${i<2?" g":""}">${fmt(n)}</div><div class="c">${c}</div></div>`).join("");
-  drawBars($("trafChart"), t.series, ["v","u"], 150);
-  $("topPaths").innerHTML = (t.topPaths.length?t.topPaths:[{path:"No views recorded yet",c:""}])
-    .map(p=>`<tr><td class="k">${esc(p.path)}</td><td class="v">${fmt(p.c)}</td></tr>`).join("");
-  $("topRefs").innerHTML = (t.topRefs.length?t.topRefs:[{ref:"direct / none yet",c:""}])
-    .map(p=>`<tr><td class="k">${esc(p.ref)}</td><td class="v">${fmt(p.c)}</td></tr>`).join("");
-
-  // usage
-  const u = d.usage||{today:{},d30:{},byKind30:[]};
-  $("useStats").innerHTML = [
-    [credit(u.today.t)+"", "Spend today"],[fmt(u.today.c),"Requests today"],
-    [credit(u.d30.t),"Spend &#183; 30 days"],[fmt(u.d30.c),"Requests &#183; 30 days"],
-    [fmt(u.activeToday),"Active users today"],[fmt(u.active7d),"Active &#183; 7 days"]
-  ].map(([n,c],i)=>`<div class="stat"><div class="n${i===0||i===2?" g":""}" style="font-size:1.45rem">${n}</div><div class="c">${c}</div></div>`).join("");
-  drawBars($("useChart"), (d.traffic&&d.traffic.series)||[], ["t"], 130);
-  const maxT = Math.max(1, ...(u.byKind30||[]).map(x=>x.t));
-  $("byRoom").innerHTML = (u.byKind30&&u.byKind30.length? u.byKind30 : [{kind:"No usage yet",t:0,c:0}]).map(x=>`
-    <table class="mini"><tr><td class="k">${ROOMNAMES[x.kind]||esc(x.kind)}</td><td class="v">${credit(x.t)} &#183; ${fmt(x.c)} req</td></tr></table>
-    <div class="bar"><i style="width:${Math.round(x.t/maxT*100)}%"></i></div><div style="height:9px"></div>`).join("");
-
-  // revenue
-  const rv = d.revenue||{}, rc = d.receipts||{d30:{},lifetime:{},byKind30:[],recent:[]};
-  $("rev").innerHTML = `
-    <div><div class="biglbl">Estimated MRR</div><div class="big gilt">${money((rv.mrr||0)*100)}</div></div>
-    <div><div class="biglbl">Stripe receipts &#183; 30 days</div><div class="big" style="font-size:1.7rem;color:var(--white)">${money(rc.d30.cents)} <span style="font-family:var(--sans);font-size:.82rem;color:var(--muted)">&#183; ${fmt(rc.d30.count)} payments</span></div></div>
-    <div><div class="biglbl">Lifetime receipts</div><div class="big" style="font-size:1.7rem;color:var(--white)">${money(rc.lifetime.cents)}</div></div>
-    <div class="side">Crowned accounts: <b>${fmt(rv.proCount)}</b> &#183; <span>price</span> $${rv.pricePerMonth}/mo &#183; <span>run rate</span> ${money((rv.annualRunRate||0)*100)}/yr</div>`;
-  $("payRecent").innerHTML = (rc.recent.length?rc.recent:[{}]).map(p=>p.ts?
-    `<tr><td class="k">${new Date(p.ts).toLocaleDateString()} &#183; ${esc(p.kind)}</td><td class="v">${money(p.amount_cents)} <span style="color:var(--faint)">${esc(p.email||"")}</span></td></tr>`
-    : `<tr><td class="k">No Stripe receipts recorded yet.</td><td class="v"></td></tr>`).join("");
-  $("payKinds").innerHTML = (rc.byKind30.length?rc.byKind30:[{kind:"No receipts yet",s:0,c:0}]).map(p=>
-    `<tr><td class="k">${esc(p.kind)}</td><td class="v">${money(p.s)} &#183; ${fmt(p.c)}</td></tr>`).join("");
-
-  // users
-  USERS = d.users||[]; $("acctCount").textContent = USERS.length + " accounts";
-  renderUsers();
-}
-
-function renderUsers(){
-  const f = ($("filter").value||"").toLowerCase();
-  const rows = USERS.filter(u=>!f || (u.username||"").toLowerCase().includes(f) || (u.email||"").toLowerCase().includes(f));
-  $("userRows").innerHTML = rows.map(u=>`<tr>
-    <td>${esc(u.username)}</td><td class="email">${esc(u.email)}</td>
-    <td class="num">${u.created_at?new Date(u.created_at).toLocaleDateString():""}</td>
-    <td><span class="badge ${u.tier==="pro"?"pro":"free"}">${u.tier==="pro"?"CROWNED":"FREE"}</span>${u.floor?'<span class="badge floor">FLOOR</span>':""}</td>
-    <td class="num">${fmt(u.tokens_used)}</td><td class="num">${credit(u.topup_tokens)}</td>
-    <td style="text-align:right"><button class="xdel" title="Delete this account" onclick="delUser('${esc(u.email)}', this)">Delete</button></td></tr>`).join("")
-    || `<tr><td colspan="7" class="email">No accounts match.</td></tr>`;
-}
-
-async function delUser(email, btn){
-  if(btn.dataset.armed!=="1"){
-    btn.dataset.armed="1"; btn.classList.add("arm"); btn.textContent="Delete forever?";
-    setTimeout(()=>{ btn.dataset.armed=""; btn.classList.remove("arm"); btn.textContent="Delete"; }, 4000);
-    return;
-  }
-  btn.disabled=true; btn.textContent="Deleting\u2026";
-  try{
-    const r = await fetch("/api/admin/user-delete",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"include",body:JSON.stringify({email})});
-    const d = await r.json().catch(()=>({}));
-    if(!r.ok){ btn.disabled=false; btn.classList.remove("arm"); btn.dataset.armed=""; btn.textContent="Delete"; alert(d.message||"Delete failed."); return; }
-    USERS = USERS.filter(u=>(u.email||"").toLowerCase()!==email.toLowerCase());
-    $("acctCount").textContent = USERS.length + " accounts";
-    renderUsers();
-  }catch(e){ btn.disabled=false; btn.textContent="Delete"; alert("Could not reach the server."); }
-}
-
-function drawBars(svg, series, keys, H){
-  if(!svg) return;
-  const W=560, pad=4, n=Math.max(1,series.length), bw=(W-pad*2)/n;
-  const max = Math.max(1, ...series.flatMap(s=>keys.map(k=>s[k]||0)));
-  let out = "";
-  series.forEach((s,i)=>{
-    const x = pad + i*bw;
-    keys.forEach((k,j)=>{
-      const v = s[k]||0, h = Math.round((v/max)*(H-30));
-      const w = bw*0.6/keys.length, xo = x + bw*0.2 + j*w;
-      out += `<rect x="${xo.toFixed(1)}" y="${H-18-h}" width="${Math.max(1,w-1.5).toFixed(1)}" height="${h}" fill="${j===0?"#FF2D95":"#FF6FB6"}" opacity="${j===0?1:.85}"><title>${s.d}: ${fmt(v)}</title></rect>`;
-    });
-    if(n<=14) out += `<text x="${(x+bw/2).toFixed(1)}" y="${H-4}" text-anchor="middle" font-family="JetBrains Mono" font-size="8.5" fill="#8B816D">${s.d}</text>`;
-  });
-  svg.innerHTML = out;
-}
-
-function demoData(){
-  const series=[...Array(14)].map((_,i)=>({d:(i+12)+"/10",v:40+Math.round(Math.sin(i)*20+i*6),u:18+Math.round(i*2.4),t:120000+i*30000}));
-  return {statuses:{anthropic:1,rooms:1,floorFeed:1,stripe:1,images:1,email:1,db:1},
-    stats:{total:2,pro:0,free:2,signups7d:0,signups30d:0,conversionPct:0},
-    traffic:{today:{views:86,uniques:41},d7:{views:512,uniques:203},d30:{views:1904,uniques:streak(641)},series,
-      topPaths:[{path:"/",c:912},{path:"/chat",c:604},{path:"/about",c:121},{path:"/contact",c:84}],
-      topRefs:[{ref:"google.com",c:311},{ref:"discord.com",c:92},{ref:"korvus.industries",c:41}]},
-    usage:{today:{t:412000,c:37},d30:{t:9480000,c:803},activeToday:2,active7d:2,
-      byKind30:[{kind:"console",t:5200000,c:488},{kind:"room:the-floor",t:2100000,c:141},{kind:"room:unfiltered",t:1100000,c:92},{kind:"room:deep-logic",t:680000,c:44},{kind:"room:visual-analysis",t:400000,c:38}]},
-    revenue:{proCount:0,pricePerMonth:49.99,mrr:0,annualRunRate:0},
-    receipts:{d30:{cents:2497,count:2},lifetime:{cents:2497,count:2},byKind30:[{kind:"topup",s:999,c:1},{kind:"floor",s:1498,c:1}],
-      recent:[{ts:Date.now()-3*864e5,email:"trader@example.com",kind:"floor",amount_cents:1498,currency:"usd"},{ts:Date.now()-6*864e5,email:"vx@example.com",kind:"topup",amount_cents:999,currency:"usd"}]},
-    users:[{username:"Vxmpira.N",email:"blackcrownvxj.llc@outlook.com",tier:"free",created_at:Date.now()-140*864e5,tokens_used:1112050,topup_tokens:250000,floor:1},
-           {username:"Vxmpira.J",email:"example2@outlook.com",tier:"free",created_at:Date.now()-140*864e5,tokens_used:9000,topup_tokens:0,floor:0}]};
-  function streak(n){return n}
-}
-
-boot();
+/* already unlocked in this browser: go straight in */
+fetch("/api/admin/status", { credentials:"include" }).then(r=>r.json()).then(d=>{ if(d && d.unlocked) enter(); else $("em").focus(); }).catch(()=>{});
 </script>
 </body>
 </html>
