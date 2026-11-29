@@ -8,6 +8,10 @@
  *   Metering      per-user (and per-IP anonymous) monthly token budgets, enforced server-side
  *   Rate limiting per-IP request caps on /api/chat and auth
  *   Billing       Stripe Checkout + webhook writes Pro/Free to the DB, keyed to the user
+ *   Hardening     email confirmation on sign-up, per-account sign-in lockout, hashed sessions,
+ *                 same-origin checks, per-route body limits, spend caps for visitors, audit trail
+ *   Admin         /admin is a login page; the terminal itself is served by /api/admin/app only to an
+ *                 admin who signed in with password + emailed code (see "admin terminal" below)
  *
  * Card data NEVER touches this server. Stripe stays dormant until STRIPE_* keys are set.
  */
@@ -105,7 +109,7 @@ const TOPUP_PACKS = {
 // Admin portal: a logged-in user whose email is in ADMIN_EMAILS (comma-separated) gets admin access.
 const ADMIN_EMAILS  = String(process.env.ADMIN_EMAILS || "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
 const PRO_PRICE_USD = parseFloat(process.env.PRO_PRICE_USD || "49.99");
-const isAdmin = u => !!u && ADMIN_EMAILS.includes(String(u.email).toLowerCase());
+const isAdmin = u => !!u && !!u.email_verified && !u.suspended && ADMIN_EMAILS.includes(String(u.email).toLowerCase());
 
 // Email (AWS SES via SMTP). Dormant until SMTP_* are set in crown.env. Powers password reset.
 const SMTP_HOST = process.env.SMTP_HOST;
@@ -118,6 +122,47 @@ const mailer = (SMTP_HOST && SMTP_USER && SMTP_PASS)
   : null;
 const sha256 = s => crypto.createHash("sha256").update(String(s)).digest("hex");
 const escapeHtml = s => String(s==null?"":s).replace(/[&<>"']/g, m => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[m]));
+
+// ===== hardening: settings you can change in crown.env =====
+const dns = require("dns").promises;
+const ADMIN_2FA      = String(process.env.ADMIN_2FA || "on").toLowerCase() !== "off";  // emailed one-time code on admin sign-in
+const ADMIN_HOURS    = parseFloat(process.env.ADMIN_HOURS || "12");                    // how long one admin sign-in lasts
+const VERIFY_MIN     = parseInt(process.env.VERIFY_CODE_MIN || "30", 10);              // lifetime of a sign-up code, minutes
+const MAIL_DAILY_CAP = parseInt(process.env.MAIL_DAILY_CAP || "300", 10);              // most emails this server will send in a day
+const ANON_DAILY_CAP = parseInt(process.env.ANON_DAILY_CAP || "150000", 10);           // all visitors without an account, together, tokens a day
+const ANON_MAX_CHARS = parseInt(process.env.ANON_MAX_CHARS || "12000", 10);            // longest conversation a visitor without an account may send
+const FREE_MAX_CHARS = parseInt(process.env.FREE_MAX_CHARS || "40000", 10);            // same, for a free account
+const CREDIT_TOKENS_PER_USD = 50000;                                                   // how the terminal shows tokens as dollars
+const hashTok = t => sha256("crown-session|" + t);                                     // sessions are stored hashed, never as the cookie value
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(Object.assign(new Error("timeout"), { code:"ETIMEOUT" })), ms))]);
+
+// Addresses that can never receive mail, and throwaway inboxes. Add more with DISPOSABLE_EXTRA=a.com,b.com
+const RESERVED_DOMAINS = new Set(["example.com","example.org","example.net","localhost","test.com"]);
+const RESERVED_TLDS = /\.(test|example|invalid|localhost|local|internal|lan)$/i;
+const DISPOSABLE = new Set(("mailinator.com,guerrillamail.com,guerrillamail.net,guerrillamail.org,sharklasers.com,grr.la,10minutemail.com,10minutemail.net," +
+  "tempmail.com,temp-mail.org,temp-mail.io,tempmailo.com,tempr.email,tmpmail.org,tmpmail.net,yopmail.com,yopmail.net,trashmail.com,trashmail.net," +
+  "getnada.com,nada.email,dispostable.com,maildrop.cc,throwawaymail.com,fakeinbox.com,emailondeck.com,mohmal.com,moakt.com,mailnesia.com," +
+  "mintemail.com,spamgourmet.com,discard.email,burnermail.io,1secmail.com,1secmail.net,1secmail.org,mailcatch.com,inboxkitten.com,minuteinbox.com," +
+  "tempinbox.com,spam4.me,mytemp.email,emailfake.com,fakemail.net,throwaway.email,getairmail.com,mailsac.com,harakirimail.com," +
+  String(process.env.DISPOSABLE_EXTRA || "")).split(",").map(s => s.trim().toLowerCase()).filter(Boolean));
+
+// "" when the address looks deliverable, otherwise the reason it was refused.
+async function emailDomainProblem(email) {
+  const domain = String(email).split("@")[1] || "";
+  if (RESERVED_DOMAINS.has(domain) || RESERVED_TLDS.test(domain)) return "reserved";
+  if (DISPOSABLE.has(domain)) return "disposable";
+  if (String(process.env.EMAIL_MX_CHECK || "on").toLowerCase() === "off") return "";
+  const gone = e => e && (e.code === "ENOTFOUND" || e.code === "ENODATA");
+  try {
+    const mx = await withTimeout(dns.resolveMx(domain), 3000);
+    if (Array.isArray(mx) && mx.some(m => m && m.exchange && m.exchange !== ".")) return "";
+    return "no_mail";
+  } catch (e) {
+    if (!gone(e)) return "";                       // trouble on our side: never punish the visitor for it
+    try { const a = await withTimeout(dns.resolve4(domain), 3000); return a && a.length ? "" : "no_mail"; }
+    catch (e2) { return gone(e2) ? "no_mail" : ""; }
+  }
+}
 
 // ---- database ----
 const DB_PATH = process.env.CROWN_DB || "/var/lib/crown/crown.db";
@@ -165,6 +210,35 @@ try { db.exec("ALTER TABLE users ADD COLUMN avatar TEXT"); } catch (e) { /* colu
 try { db.exec("ALTER TABLE users ADD COLUMN topup_tokens INTEGER NOT NULL DEFAULT 0"); } catch (e) { /* column already exists */ }
 try { db.exec("ALTER TABLE users ADD COLUMN floor INTEGER NOT NULL DEFAULT 0"); } catch (e) { /* column already exists */ }
 
+// ---- hardening migrations (safe to re-run on every boot) ----
+// Accounts that existed before email verification count as confirmed; new ones start unconfirmed.
+try { db.exec("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1"); } catch (e) { /* column already exists */ }
+try { db.exec("ALTER TABLE users ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0"); } catch (e) { /* column already exists */ }
+try { db.exec("ALTER TABLE users ADD COLUMN last_login INTEGER"); } catch (e) { /* column already exists */ }
+try { db.exec("ALTER TABLE sessions ADD COLUMN created_at INTEGER"); } catch (e) { /* column already exists */ }
+try { db.exec("ALTER TABLE sessions ADD COLUMN admin_until INTEGER NOT NULL DEFAULT 0"); } catch (e) { /* column already exists */ }
+try { db.exec("ALTER TABLE sessions ADD COLUMN hashed INTEGER NOT NULL DEFAULT 0"); } catch (e) { /* column already exists */ }
+db.exec(`
+CREATE TABLE IF NOT EXISTS email_codes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, purpose TEXT NOT NULL,
+  code_hash TEXT NOT NULL, token_hash TEXT, expires_at INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_codes_user ON email_codes(user_id, purpose);
+CREATE TABLE IF NOT EXISTS audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+  actor TEXT, action TEXT NOT NULL, target TEXT, detail TEXT, ip_hash TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts);
+CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
+// One time: sign-ins saved as the raw cookie value become hashes, so a copy of the database cannot be used to sign in.
+// Everyone stays signed in: the cookie is unchanged, only what the server keeps is.
+{
+  const raw = db.prepare("SELECT token FROM sessions WHERE hashed = 0").all();
+  const up  = db.prepare("UPDATE sessions SET token = ?, hashed = 1 WHERE token = ?");
+  if (raw.length) db.transaction(() => { for (const r of raw) up.run(hashTok(r.token), r.token); })();
+}
+
 // ---- first-party analytics: page views, token usage, Stripe receipts ----
 db.exec(`
 CREATE TABLE IF NOT EXISTS events (
@@ -188,7 +262,7 @@ const q = {
   userByEmail:    db.prepare("SELECT * FROM users WHERE email = ?"),
   userById:       db.prepare("SELECT * FROM users WHERE id = ?"),
   userByCustomer: db.prepare("SELECT * FROM users WHERE stripe_customer_id = ?"),
-  insertUser:     db.prepare("INSERT INTO users (email,username,password_hash,tier,tokens_used,period_start,created_at) VALUES (?,?,?,'free',0,?,?)"),
+  insertUser:     db.prepare("INSERT INTO users (email,username,password_hash,tier,tokens_used,period_start,created_at,email_verified) VALUES (?,?,?,'free',0,?,?,?)"),
   setTokens:      db.prepare("UPDATE users SET tokens_used = ?, period_start = ? WHERE id = ?"),
   addTokens:      db.prepare("UPDATE users SET tokens_used = tokens_used + ? WHERE id = ?"),
   addTopup:       db.prepare("UPDATE users SET topup_tokens = MAX(0, topup_tokens + ?) WHERE id = ?"),
@@ -196,7 +270,7 @@ const q = {
   setTier:        db.prepare("UPDATE users SET tier = ? WHERE id = ?"),
   setTierCust:    db.prepare("UPDATE users SET tier = ?, stripe_customer_id = ? WHERE id = ?"),
   setCustomer:    db.prepare("UPDATE users SET stripe_customer_id = ? WHERE id = ?"),
-  insertSession:  db.prepare("INSERT INTO sessions (token,user_id,expires_at) VALUES (?,?,?)"),
+  insertSession:  db.prepare("INSERT INTO sessions (token,user_id,expires_at,created_at,hashed) VALUES (?,?,?,?,1)"),   // token column holds a hash
   sessionByToken: db.prepare("SELECT * FROM sessions WHERE token = ?"),
   delSession:     db.prepare("DELETE FROM sessions WHERE token = ?"),
   anonGet:        db.prepare("SELECT * FROM anon_usage WHERE ip = ?"),
@@ -219,31 +293,191 @@ const q = {
 const now      = () => Date.now();
 const inDays   = d => now() + d * 24 * 60 * 60 * 1000;
 const genToken = () => crypto.randomBytes(32).toString("hex");
-const validEmail = e => typeof e === "string" && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e);
+const validEmail = e => typeof e === "string" && e.length <= 254 && /^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/.test(e);
 const clientIp = req => String(req.headers["x-real-ip"] || (req.headers["x-forwarded-for"] || "").split(",")[0] || req.socket.remoteAddress || "0.0.0.0").trim();
+// One IPv6 customer owns a whole /64, so the free trial is counted per /64, not per address.
+const anonKey  = ip => (ip.includes(":") && !ip.startsWith("::ffff:")) ? ip.split(":").slice(0, 4).join(":") + "::/64" : ip;
+const maskEmail = e => String(e).replace(/^(.).*(@.*)$/, "$1***$2");
 
 function parseCookies(req){
   const out = {}; const h = req.headers.cookie; if (!h) return out;
-  h.split(";").forEach(p => { const i = p.indexOf("="); if (i > 0) out[p.slice(0,i).trim()] = decodeURIComponent(p.slice(i+1).trim()); });
+  h.split(";").forEach(p => {
+    const i = p.indexOf("="); if (i <= 0) return;
+    const v = p.slice(i+1).trim();
+    try { out[p.slice(0,i).trim()] = decodeURIComponent(v); } catch (_) { /* a malformed cookie is ignored, never fatal */ }
+  });
   return out;
 }
 function rollPeriod(u){
   if (now() - u.period_start >= PERIOD_MS) { q.setTokens.run(0, now(), u.id); u.tokens_used = 0; u.period_start = now(); }
   return u;
 }
-function getSessionUser(req){
-  const t = parseCookies(req).crown_session; if (!t) return null;
-  const s = q.sessionByToken.get(t); if (!s) return null;
-  if (s.expires_at < now()) { q.delSession.run(t); return null; }
-  const u = q.userById.get(s.user_id); if (!u) return null;
-  return rollPeriod(u);
+
+// statements added with the hardening work
+const qx = {
+  rowSession:   db.prepare("SELECT * FROM sessions WHERE token = ?"),
+  touchLogin:   db.prepare("UPDATE users SET last_login = ? WHERE id = ?"),
+  setVerified:  db.prepare("UPDATE users SET email_verified = ? WHERE id = ?"),
+  setSuspended: db.prepare("UPDATE users SET suspended = ? WHERE id = ?"),
+  setEmail:     db.prepare("UPDATE users SET email = ? WHERE id = ?"),
+  delOthers:    db.prepare("DELETE FROM sessions WHERE user_id = ? AND token != ?"),
+  delAllBut:    db.prepare("DELETE FROM sessions WHERE token != ?"),
+  unlock:       db.prepare("UPDATE sessions SET admin_until = ? WHERE token = ?"),
+  sweepSessions:db.prepare("DELETE FROM sessions WHERE expires_at < ?"),
+  liveSessions: db.prepare("SELECT COUNT(*) AS c FROM sessions WHERE expires_at >= ?"),
+  countUnverified: db.prepare("SELECT COUNT(*) AS c FROM users WHERE email_verified = 0"),
+  countSuspended:  db.prepare("SELECT COUNT(*) AS c FROM users WHERE suspended = 1"),
+  staleUnverified: db.prepare("SELECT id, email FROM users WHERE email_verified = 0 AND created_at < ? AND tier = 'free' AND floor = 0 AND topup_tokens = 0 AND stripe_customer_id IS NULL"),
+  adminUsers:   db.prepare(`SELECT u.id, u.username, u.email, u.tier, u.created_at, u.tokens_used, u.topup_tokens, u.floor,
+      u.email_verified, u.suspended, u.last_login, (u.stripe_customer_id IS NOT NULL) AS stripe,
+      (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at >= @t) AS sessions,
+      (SELECT COALESCE(SUM(tokens),0) FROM usage_log l WHERE l.user_id = u.id AND l.ts >= @d30) AS tokens30
+    FROM users u ORDER BY u.created_at DESC LIMIT 2000`),
+  anonSince:    db.prepare("SELECT COALESCE(SUM(tokens),0) AS t FROM usage_log WHERE ts >= ? AND user_id IS NULL"),
+};
+
+// ---- switches the owner flips from the admin terminal (kept in the database) ----
+const SETTING_DEFAULTS = { signups_open:"1", anon_trial:"1", require_verification:"1", chat_paused:"0" };
+const qs = {
+  get: db.prepare("SELECT v FROM settings WHERE k = ?"),
+  set: db.prepare("INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"),
+};
+const setting = k => { const r = qs.get.get(k); return r ? r.v : SETTING_DEFAULTS[k]; };
+const flag = k => setting(k) === "1";
+const allSettings = () => Object.fromEntries(Object.keys(SETTING_DEFAULTS).map(k => [k, flag(k)]));
+// Verification only bites when the server can actually send the email.
+const requireVerify = () => flag("require_verification") && !!mailer;
+const needsVerify = u => !!u && !u.email_verified && requireVerify();
+
+// ---- audit trail: who did what, kept for the admin terminal ----
+const qaud = {
+  add:    db.prepare("INSERT INTO audit (ts,actor,action,target,detail,ip_hash) VALUES (?,?,?,?,?,?)"),
+  recent: db.prepare("SELECT ts, actor, action, target, detail FROM audit ORDER BY id DESC LIMIT ?"),
+  counts: db.prepare("SELECT action, COUNT(*) AS c FROM audit WHERE ts >= ? GROUP BY action"),
+  trim:   db.prepare("DELETE FROM audit WHERE id <= (SELECT COALESCE(MAX(id),0) FROM audit) - 8000"),
+};
+function audit(req, action, target, detail, actor){
+  try { qaud.add.run(now(), actor || null, action, target ? String(target).slice(0, 160) : null, detail ? String(detail).slice(0, 300) : null, req ? dayHash(clientIp(req)) : null); } catch (_) {}
 }
+
+// ---- sessions ----
+function newSession(res, userId){
+  const token = genToken();
+  q.insertSession.run(hashTok(token), userId, inDays(SESSION_DAYS), now());
+  setSessionCookie(res, token);
+  return token;
+}
+// -> { s: session row, u: user } or null. Suspended accounts have no session.
+function getSession(req){
+  const t = parseCookies(req).crown_session; if (!t || t.length > 200) return null;
+  const s = qx.rowSession.get(hashTok(t)); if (!s) return null;
+  if (s.expires_at < now()) { q.delSession.run(s.token); return null; }
+  const u = q.userById.get(s.user_id); if (!u || u.suspended) return null;
+  return { s, u: rollPeriod(u) };
+}
+function getSessionUser(req){ const x = getSession(req); return x ? x.u : null; }
 function setSessionCookie(res, token){
   res.cookie("crown_session", token, { ...cookieOpts(), maxAge: SESSION_DAYS*24*60*60*1000 });
 }
 const effectiveTier = u => (isAdmin(u) ? "pro" : u.tier);   // owner/admins get full Pro access
 const userLimit = u => (effectiveTier(u) === "pro" ? PRO_FAIR_USE : FREE_LIMIT);
-const publicUser = u => ({ username:u.username, email:u.email, tier:effectiveTier(u), tokensUsed:u.tokens_used, limit:userLimit(u), avatar:u.avatar||null, topupTokens:u.topup_tokens||0, floor:!!(u.floor || isAdmin(u)), admin:isAdmin(u) });
+const publicUser = u => ({ username:u.username, email:u.email, tier:effectiveTier(u), tokensUsed:u.tokens_used, limit:userLimit(u), avatar:u.avatar||null, topupTokens:u.topup_tokens||0, floor:!!(u.floor || isAdmin(u)), admin:isAdmin(u), verified:!!u.email_verified, needsVerify:needsVerify(u) });
+
+// ---- email: one door for every message this server sends ----
+let mailDay = "", mailCount = 0;
+async function sendMail(req, kind, to, subject, text, html){
+  if (!mailer) return { ok:false, why:"unconfigured" };
+  const day = new Date().toISOString().slice(0, 10);
+  if (day !== mailDay) { mailDay = day; mailCount = 0; }
+  if (mailCount >= MAIL_DAILY_CAP) { audit(req, "mail_capped", to, kind); return { ok:false, why:"capped" }; }
+  mailCount++;
+  try { await mailer.sendMail({ from:`Crown <${MAIL_FROM}>`, to, subject, text, html }); audit(req, "mail_sent", to, kind); return { ok:true }; }
+  catch (e) { console.error("[mail] " + kind + " failed: " + e.message); audit(req, "mail_fail", to, kind + ": " + e.message); return { ok:false, why:"send_failed" }; }
+}
+// the house letterhead: black page, pink crown
+function mailShell(heading, bodyHtml, button, footnote){
+  return `<div style="background:#000;padding:28px 12px;font-family:Arial,Helvetica,sans-serif">
+  <div style="max-width:520px;margin:0 auto;background:#0d0a0c;border:1px solid #3a1228;border-radius:12px;padding:30px 28px;color:#f0ebdf">
+    <div style="font-size:15px;font-weight:bold;letter-spacing:3px;color:#ff2d95">CROWN</div>
+    <div style="font-size:10px;letter-spacing:3px;color:#8b816d;margin-top:3px">BLACKCROWN INTELLIGENCE</div>
+    <h2 style="color:#ffffff;font-size:21px;margin:22px 0 8px">${heading}</h2>
+    <div style="color:#c9c2b3;font-size:15px;line-height:1.6">${bodyHtml}</div>
+    ${button ? `<p style="margin:24px 0 6px"><a href="${button.href}" style="background:#ff2d95;color:#0d0d11;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:8px;display:inline-block">${button.label}</a></p>` : ""}
+    ${footnote ? `<p style="color:#8b816d;font-size:12.5px;line-height:1.6;margin-top:20px">${footnote}</p>` : ""}
+  </div></div>`;
+}
+const codeBox = code => `<div style="font-family:'Courier New',monospace;font-size:30px;font-weight:bold;letter-spacing:8px;color:#ffffff;background:#000;border:1px solid #ff2d95;border-radius:8px;padding:14px 0;text-align:center;margin:18px 0">${code}</div>`;
+
+// ---- one-time codes (sign-up confirmation, admin sign-in) ----
+const qc = {
+  clear: db.prepare("UPDATE email_codes SET used = 1 WHERE user_id = ? AND purpose = ? AND used = 0"),
+  add:   db.prepare("INSERT INTO email_codes (user_id,purpose,code_hash,token_hash,expires_at,created_at) VALUES (?,?,?,?,?,?)"),
+  live:  db.prepare("SELECT * FROM email_codes WHERE user_id = ? AND purpose = ? AND used = 0 ORDER BY id DESC LIMIT 1"),
+  byTok: db.prepare("SELECT * FROM email_codes WHERE token_hash = ? AND used = 0"),
+  bump:  db.prepare("UPDATE email_codes SET attempts = attempts + 1 WHERE id = ?"),
+  use:   db.prepare("UPDATE email_codes SET used = 1 WHERE id = ?"),
+  sentSince: db.prepare("SELECT COUNT(*) AS c FROM email_codes WHERE user_id = ? AND purpose = ? AND created_at >= ?"),
+  sweep: db.prepare("DELETE FROM email_codes WHERE expires_at < ?"),
+  drop:  db.prepare("DELETE FROM email_codes WHERE user_id = ?"),
+};
+const codeHash = (uid, code) => sha256("crown-code|" + uid + "|" + code);
+function issueCode(userId, purpose, minutes, withToken){
+  const code  = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+  const token = withToken ? genToken() : null;
+  qc.clear.run(userId, purpose);                       // only the newest code works
+  qc.add.run(userId, purpose, codeHash(userId, code), token ? sha256(token) : null, now() + minutes * 60000, now());
+  return { code, token };
+}
+// "ok" | "wrong" | "locked" (six wrong tries) | "expired"
+function checkCode(userId, purpose, code){
+  const row = qc.live.get(userId, purpose);
+  if (!row || row.expires_at < now()) return "expired";
+  if (row.attempts >= 6) return "locked";
+  const a = Buffer.from(codeHash(userId, String(code == null ? "" : code).replace(/\D/g, "").slice(0, 12))), b = Buffer.from(row.code_hash);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) { qc.bump.run(row.id); return "wrong"; }
+  qc.use.run(row.id);
+  return "ok";
+}
+// Sends the confirmation email. One a minute and five an hour per account, unless an admin forces it.
+async function sendVerifyEmail(req, u, force){
+  if (!force) {
+    if (qc.sentSince.get(u.id, "verify", now() - 60000).c >= 1)   return { ok:false, why:"wait" };
+    if (qc.sentSince.get(u.id, "verify", now() - 3600000).c >= 5) return { ok:false, why:"rate" };
+  }
+  const { code, token } = issueCode(u.id, "verify", VERIFY_MIN, true);
+  const link = `${PUBLIC_URL}/verify?token=${token}`;
+  return sendMail(req, "verify", u.email, "Confirm your email for Crown",
+    `Hi ${u.username},\n\nYour Crown confirmation code is ${code}\n\nEnter it on the page where you signed up, or open this link:\n${link}\n\nThe code works for ${VERIFY_MIN} minutes. If you did not create a Crown account, ignore this email and nothing happens.\n\nBlackCrown VxJ`,
+    mailShell("Confirm your email",
+      `Hi ${escapeHtml(u.username)}, enter this code on the page where you signed up to open your Crown account.${codeBox(code)}Or confirm with one click:`,
+      { href: link, label: "Confirm my email" },
+      `The code and the button work for ${VERIFY_MIN} minutes. If you did not create a Crown account, ignore this email and nothing happens.`));
+}
+
+// ---- failed sign-ins: counted per account, so guessing one password is slow from any number of addresses ----
+const fails = new Map();
+const failCount = key => { const e = fails.get(key); return e && now() <= e.reset ? e.n : 0; };
+function failHit(key, windowMs){
+  const t = now(); let e = fails.get(key);
+  if (!e || t > e.reset) { e = { n:0, reset:t + windowMs }; fails.set(key, e); }
+  return ++e.n;
+}
+const DUMMY_HASH = bcrypt.hashSync("crown-no-such-account", 10);   // compared against when the email is unknown, so timing tells nothing
+// -> { u } on success, otherwise { status, body } ready to send
+async function checkLogin(req, email, password){
+  if (rateLimited("auth:" + clientIp(req), 12, 60000)) return { status:429, body:{ error:"rate", message:"Too many attempts. Try again shortly." } };
+  if (failCount("lf:" + email) >= 8) return { status:429, body:{ error:"locked", message:"Too many failed attempts on this account. Wait 15 minutes, or reset your password." } };
+  const u = email ? q.userByEmail.get(email) : null;
+  const ok = await bcrypt.compare(String(password || "").slice(0, 200), u ? u.password_hash : DUMMY_HASH);
+  if (!u || !ok) {
+    const n = failHit("lf:" + email, 15 * 60000);
+    audit(req, n === 8 ? "login_locked" : "login_fail", String(email).slice(0, 120));
+    return { status:401, body:{ error:"bad_creds", message:"Wrong email or password." } };
+  }
+  if (u.suspended) { audit(req, "login_suspended", u.email); return { status:403, body:{ error:"suspended", message:"This account is suspended. Contact support." } }; }
+  fails.delete("lf:" + email);
+  return { u };
+}
 
 // ---- analytics plumbing ----
 const qa = {
@@ -284,6 +518,16 @@ if (sweep.unref) sweep.unref();
 const app = express();
 app.disable("x-powered-by");
 
+// A handler that throws or rejects must never take the whole server down, and must never show
+// a stack trace to the visitor. Every route added below passes its errors to the handler at the bottom.
+for (const m of ["get", "post", "put", "delete"]) {
+  const orig = app[m].bind(app);
+  app[m] = (p, ...hs) => orig(p, ...hs.map(h => (typeof h !== "function" || h.length === 4) ? h : function (req, res, next) {
+    try { const r = h(req, res, next); if (r && typeof r.catch === "function") r.catch(next); }
+    catch (e) { next(e); }
+  }));
+}
+
 /* Stripe webhook: RAW body, registered BEFORE express.json() */
 // A subscription is a Floor subscription when it carries the FLOOR_PRICE_ID price.
 // Set FLOOR_PRICE_ID in crown.env to the price behind the Discord payment link.
@@ -296,7 +540,7 @@ app.post("/api/stripe/webhook", express.raw({ type: "application/json" }), (req,
   if (!stripe || !STRIPE_WHSEC) return res.status(400).send("Stripe not configured");
   let event;
   try { event = stripe.webhooks.constructEvent(req.body, req.headers["stripe-signature"], STRIPE_WHSEC); }
-  catch (err) { console.error("Webhook signature failed:", err.message); return res.status(400).send(`Webhook Error: ${err.message}`); }
+  catch (err) { console.error("Webhook signature failed:", err.message); return res.status(400).send("Webhook signature check failed"); }
   try {
     if (event.type === "checkout.session.completed") {
       const s = event.data.object;
@@ -338,40 +582,171 @@ app.post("/api/stripe/webhook", express.raw({ type: "application/json" }), (req,
   res.json({ received: true });
 });
 
-app.use(express.json({ limit: "14mb" }));   // headroom for image/PDF attachments (base64) on /api/chat
-
-app.get("/api/health", (_req, res) =>
-  res.json({ ok:true, model:MODEL, keyLoaded:!!KEY, stripe:!!stripe, priceSet:!!STRIPE_PRICE, db:true, accounts:true, images:!!IMAGE_KEY, email:!!mailer, rooms:!!ROOMS_KEY, floorFeed:fs.existsSync(FLOOR_CONTEXT_PATH) }));
-
-// ---- auth ----
-app.post("/api/register", (req, res) => {
-  if (rateLimited("auth:"+clientIp(req), 12, 60000)) return res.status(429).json({ error:"rate", message:"Too many attempts. Try again shortly." });
-  const email = String(req.body.email || "").trim().toLowerCase();
-  const username = String(req.body.username || "").trim();
-  const password = String(req.body.password || "");
-  if (!validEmail(email))    return res.status(400).json({ error:"bad_email", message:"Enter a valid email address." });
-  if (username.length < 3)   return res.status(400).json({ error:"bad_username", message:"Username must be at least 3 characters." });
-  if (password.length < 8)   return res.status(400).json({ error:"bad_password", message:"Password must be at least 8 characters." });
-  if (q.userByEmail.get(email)) return res.status(409).json({ error:"exists", message:"That email is already registered." });
-  const info = q.insertUser.run(email, username, bcrypt.hashSync(password, 10), now(), now());
-  const token = genToken(); q.insertSession.run(token, info.lastInsertRowid, inDays(SESSION_DAYS));
-  setSessionCookie(res, token);
-  res.json({ user: publicUser(q.userById.get(info.lastInsertRowid)) });
+// ---- request guards: run before every /api route below (the Stripe webhook above is exempt) ----
+const OWN_HOSTS = new Set();
+try { const h = new URL(PUBLIC_URL).hostname.replace(/^www\./, ""); OWN_HOSTS.add(h); OWN_HOSTS.add("www." + h); } catch (_) {}
+app.use("/api", (req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Cache-Control", "no-store");
+  // Backstop limit per visitor. Skipped when nginx is not passing the visitor's address (everyone would
+  // look like 127.0.0.1 and share one allowance); harden-check.sh reports that misconfiguration.
+  const vip = clientIp(req);
+  if (vip !== "127.0.0.1" && vip !== "::1" && vip !== "::ffff:127.0.0.1" && rateLimited("all:" + vip, 300, 60000)) return res.status(429).json({ error:"rate", message:"Too many requests. Slow down a moment." });
+  // Anything that changes data must come from our own pages. A browser on another site always
+  // announces itself in the Origin header; scripts and servers that send none are let through.
+  if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") {
+    const origin = req.headers.origin;
+    let foreign = req.headers["sec-fetch-site"] === "cross-site";
+    if (origin) {
+      let h = "";
+      try { h = new URL(origin).hostname; } catch (_) {}
+      const own = String(req.headers.host || "").split(":")[0];
+      foreign = !(h && (h === own || OWN_HOSTS.has(h)));
+    }
+    if (foreign) { audit(req, "origin_block", String(origin || "cross-site").slice(0, 120), req.originalUrl.slice(0, 80)); return res.status(403).json({ error:"bad_origin", message:"Request blocked." }); }
+  }
+  next();
 });
 
-app.post("/api/login", (req, res) => {
-  if (rateLimited("auth:"+clientIp(req), 12, 60000)) return res.status(429).json({ error:"rate", message:"Too many attempts. Try again shortly." });
+// Body size by route: only the routes that carry attachments or saved chats may be large,
+// and a visitor with no account never gets the large allowance.
+const jsonBig = express.json({ limit:"14mb" }), jsonMid = express.json({ limit:"6mb" }), jsonSmall = express.json({ limit:"256kb" });
+app.use((req, res, next) => {
+  const p = req.path, signedIn = /(?:^|;\s*)crown_session=/.test(req.headers.cookie || "");
+  if (signedIn && (p === "/api/chat" || p === "/api/room-chat")) return jsonBig(req, res, next);
+  if (signedIn && (p === "/api/workspace" || p === "/api/account/avatar" || p === "/api/cowork")) return jsonMid(req, res, next);
+  return jsonSmall(req, res, next);
+});
+app.use((req, _res, next) => { if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) req.body = {}; next(); });
+
+// Public callers learn only that the service is up. The full picture is for the box itself and for admins.
+app.get("/api/health", (req, res) => {
+  const local = !req.headers["x-real-ip"] && !req.headers["x-forwarded-for"];
+  const x = local ? null : getSession(req);
+  if (!local && !(x && isAdmin(x.u))) return res.json({ ok:true });
+  res.json({ ok:true, model:MODEL, keyLoaded:!!KEY, stripe:!!stripe, priceSet:!!STRIPE_PRICE, db:true, accounts:true, images:!!IMAGE_KEY, email:!!mailer, rooms:!!ROOMS_KEY, floorFeed:fs.existsSync(FLOOR_CONTEXT_PATH) });
+});
+
+// ---- auth ----
+const cleanName = s => String(s || "").replace(/[\u0000-\u001f\u007f<>]/g, "").trim();
+// An account that has not confirmed its email can sign in and look around, but cannot spend or buy.
+function verifyBlock(u, res){
+  if (!needsVerify(u)) return false;
+  res.status(403).json({ error:"verify_required", message:"Confirm your email to continue. Enter the code we sent to " + u.email + "." });
+  return true;
+}
+// The owner's pause switch for everything that costs model money. Admins pass so they can test.
+function pausedBlock(u, res){
+  if (!flag("chat_paused") || (u && isAdmin(u))) return false;
+  res.status(503).json({ error:"paused", message:"Crown is paused for maintenance. It will be back shortly." });
+  return true;
+}
+
+app.post("/api/register", async (req, res) => {
+  const ip = clientIp(req);
+  if (rateLimited("auth:"+ip, 12, 60000) || rateLimited("reg:"+ip, 6, 3600000)) return res.status(429).json({ error:"rate", message:"Too many attempts. Try again shortly." });
+  if (!flag("signups_open")) return res.status(403).json({ error:"signups_closed", message:"New accounts are paused right now. Please check back soon." });
   const email = String(req.body.email || "").trim().toLowerCase();
-  const u = q.userByEmail.get(email);
-  if (!u || !bcrypt.compareSync(String(req.body.password || ""), u.password_hash))
-    return res.status(401).json({ error:"bad_creds", message:"Wrong email or password." });
-  const token = genToken(); q.insertSession.run(token, u.id, inDays(SESSION_DAYS));
-  setSessionCookie(res, token);
-  res.json({ user: publicUser(rollPeriod(u)) });
+  const username = cleanName(req.body.username);
+  const password = String(req.body.password || "");
+  if (!validEmail(email))    return res.status(400).json({ error:"bad_email", message:"Enter a valid email address." });
+  if (username.length < 3 || username.length > 40) return res.status(400).json({ error:"bad_username", message:"Username must be 3 to 40 characters." });
+  if (password.length < 8 || password.length > 200) return res.status(400).json({ error:"bad_password", message:"Password must be at least 8 characters." });
+  const problem = await emailDomainProblem(email);
+  if (problem) {
+    audit(req, "signup_blocked", email, problem);
+    return res.status(400).json({ error:"bad_email", message: problem === "disposable"
+      ? "Temporary email addresses are not accepted. Use an address you keep."
+      : "That address cannot receive email. Check it and try again." });
+  }
+  if (q.userByEmail.get(email)) return res.status(409).json({ error:"exists", message:"That email is already registered." });
+  // An address on the admin list is never trusted until its owner proves the inbox.
+  const adminAddr = ADMIN_EMAILS.includes(email);
+  if (adminAddr && !mailer) return res.status(403).json({ error:"signups_closed", message:"That address cannot be registered right now." });
+  const mustVerify = requireVerify() || adminAddr;
+  let info;
+  try { info = q.insertUser.run(email, username, await bcrypt.hash(password, 11), now(), now(), mustVerify ? 0 : 1); }
+  catch (e) { return res.status(409).json({ error:"exists", message:"That email is already registered." }); }
+  const u = q.userById.get(info.lastInsertRowid);
+  newSession(res, u.id);
+  audit(req, "register", email, mustVerify ? "awaiting confirmation" : "confirmation off");
+  let sent = null;
+  if (mustVerify) sent = await sendVerifyEmail(req, u, true);
+  res.json({ user: publicUser(u), verify: mustVerify ? { required:true, sent: !!(sent && sent.ok) } : { required:false } });
+});
+
+// ---- email confirmation ----
+app.post("/api/verify/send", async (req, res) => {
+  const u = getSessionUser(req);
+  if (!u) return res.status(401).json({ error:"auth_required", message:"Please log in first." });
+  if (u.email_verified) return res.json({ ok:true, verified:true });
+  if (!mailer) return res.status(503).json({ error:"email_unconfigured", message:"Email is not available right now." });
+  const r = await sendVerifyEmail(req, u);
+  if (!r.ok) return res.status(r.why === "wait" || r.why === "rate" ? 429 : 502).json({ error:r.why, message:
+    r.why === "wait" ? "A code was just sent. Give it a minute before asking for another."
+    : r.why === "rate" ? "Too many codes requested. Try again in an hour."
+    : "We could not send the email right now. Try again in a few minutes." });
+  res.json({ ok:true, message:"A new code is on its way to " + u.email + "." });
+});
+
+app.post("/api/verify", (req, res) => {
+  if (rateLimited("verify:"+clientIp(req), 20, 60000)) return res.status(429).json({ error:"rate", message:"Too many attempts. Try again shortly." });
+  const token = String(req.body.token || "");
+  if (token) {                                         // the one-click link from the email; works without being signed in
+    const row = /^[a-f0-9]{64}$/.test(token) ? qc.byTok.get(sha256(token)) : null;
+    if (!row || row.purpose !== "verify" || row.expires_at < now())
+      return res.status(400).json({ error:"bad_token", message:"This link is invalid or has expired. Log in to Crown and request a new code." });
+    qc.use.run(row.id); qx.setVerified.run(1, row.user_id);
+    const vu = q.userById.get(row.user_id);
+    audit(req, "verified", vu && vu.email, "link");
+    return res.json({ ok:true, verified:true });
+  }
+  const u = getSessionUser(req);
+  if (!u) return res.status(401).json({ error:"auth_required", message:"Please log in first." });
+  if (u.email_verified) return res.json({ ok:true, verified:true, user: publicUser(u) });
+  const r = checkCode(u.id, "verify", req.body.code);
+  if (r !== "ok") return res.status(400).json({ error:"bad_code", reason:r, message:
+    r === "wrong" ? "That code is not right. Check the email and try again."
+    : r === "locked" ? "Too many wrong tries. Request a new code."
+    : "That code has expired. Request a new one." });
+  qx.setVerified.run(1, u.id);
+  audit(req, "verified", u.email, "code");
+  res.json({ ok:true, verified:true, user: publicUser(q.userById.get(u.id)) });
+});
+
+// Mistyped the address at sign-up? It can be corrected until it is confirmed.
+app.post("/api/verify/email", async (req, res) => {
+  const ip = clientIp(req);
+  if (rateLimited("auth:"+ip, 12, 60000) || rateLimited("chg:"+ip, 5, 3600000)) return res.status(429).json({ error:"rate", message:"Too many attempts. Try again shortly." });
+  const u = getSessionUser(req);
+  if (!u) return res.status(401).json({ error:"auth_required", message:"Please log in first." });
+  if (u.email_verified) return res.status(400).json({ error:"already", message:"This address is already confirmed." });
+  const email = String(req.body.email || "").trim().toLowerCase();
+  if (!validEmail(email)) return res.status(400).json({ error:"bad_email", message:"Enter a valid email address." });
+  if (ADMIN_EMAILS.includes(email)) return res.status(400).json({ error:"bad_email", message:"That address cannot be used." });
+  const problem = await emailDomainProblem(email);
+  if (problem) return res.status(400).json({ error:"bad_email", message: problem === "disposable" ? "Temporary email addresses are not accepted. Use an address you keep." : "That address cannot receive email. Check it and try again." });
+  if (email !== u.email) {
+    if (q.userByEmail.get(email)) return res.status(409).json({ error:"exists", message:"That email is already registered." });
+    try { qx.setEmail.run(email, u.id); } catch (e) { return res.status(409).json({ error:"exists", message:"That email is already registered." }); }
+    audit(req, "email_changed", email, "was " + u.email);
+  }
+  const fresh = q.userById.get(u.id);
+  const r = await sendVerifyEmail(req, fresh, true);
+  res.json({ user: publicUser(fresh), sent: !!r.ok });
+});
+
+app.post("/api/login", async (req, res) => {
+  const email = String(req.body.email || "").trim().toLowerCase().slice(0, 254);
+  const r = await checkLogin(req, email, req.body.password);
+  if (!r.u) return res.status(r.status).json(r.body);
+  qx.touchLogin.run(now(), r.u.id);
+  newSession(res, r.u.id);
+  res.json({ user: publicUser(rollPeriod(r.u)) });
 });
 
 app.post("/api/logout", (req, res) => {
-  const t = parseCookies(req).crown_session; if (t) q.delSession.run(t);
+  const t = parseCookies(req).crown_session; if (t) q.delSession.run(hashTok(t));
   res.clearCookie("crown_session", cookieOpts());
   res.clearCookie("crown_session", { path:"/" });   // also clear any old host-only cookie from before COOKIE_DOMAIN
   res.json({ ok:true });
@@ -386,7 +761,7 @@ app.get("/api/me", (req, res) => {
 app.post("/api/account/username", (req, res) => {
   const u = getSessionUser(req);
   if (!u) return res.status(401).json({ error:"auth_required", message:"Please log in first." });
-  const username = String(req.body.username || "").trim();
+  const username = cleanName(req.body.username);
   if (username.length < 3 || username.length > 40)
     return res.status(400).json({ error:"bad_username", message:"Name must be 3 to 40 characters." });
   q.setUsername.run(username, u.id);
@@ -394,17 +769,20 @@ app.post("/api/account/username", (req, res) => {
 });
 
 // ---- profile: change password (current password required) ----
-app.post("/api/account/password", (req, res) => {
+app.post("/api/account/password", async (req, res) => {
   if (rateLimited("pw:"+clientIp(req), 8, 60000)) return res.status(429).json({ error:"rate", message:"Too many attempts. Try again shortly." });
-  const u = getSessionUser(req);
-  if (!u) return res.status(401).json({ error:"auth_required", message:"Please log in first." });
-  const current  = String(req.body.current || "");
+  const x = getSession(req);
+  if (!x) return res.status(401).json({ error:"auth_required", message:"Please log in first." });
+  const u = x.u;
+  const current  = String(req.body.current || "").slice(0, 200);
   const password = String(req.body.password || "");
-  if (!bcrypt.compareSync(current, u.password_hash))
+  if (!(await bcrypt.compare(current, u.password_hash)))
     return res.status(403).json({ error:"bad_current", message:"Your current password is incorrect." });
-  if (password.length < 8)
+  if (password.length < 8 || password.length > 200)
     return res.status(400).json({ error:"bad_password", message:"New password must be at least 8 characters." });
-  q.setPassword.run(bcrypt.hashSync(password, 10), u.id);
+  q.setPassword.run(await bcrypt.hash(password, 11), u.id);
+  qx.delOthers.run(u.id, x.s.token);                  // every other device is signed out; this one stays
+  audit(req, "password_changed", u.email);
   res.json({ ok:true });
 });
 
@@ -415,7 +793,7 @@ app.post("/api/account/avatar", (req, res) => {
   let avatar = req.body.avatar;
   if (avatar === null || avatar === "") { q.setAvatar.run(null, u.id); return res.json({ user: publicUser(q.userById.get(u.id)) }); }
   avatar = String(avatar || "");
-  if (!/^data:image\/(png|jpe?g|webp);base64,/.test(avatar))
+  if (!/^data:image\/(png|jpe?g|webp);base64,[A-Za-z0-9+/=]+$/.test(avatar))
     return res.status(400).json({ error:"bad_image", message:"Unsupported image format." });
   if (avatar.length > 700000)
     return res.status(413).json({ error:"too_large", message:"That image is too large. Please choose a smaller one." });
@@ -429,41 +807,35 @@ app.post("/api/forgot", async (req, res) => {
   if (!mailer) return res.status(503).json({ error:"email_unconfigured", message:"Password reset isn't available yet." });
   const email = String(req.body.email || "").trim().toLowerCase();
   const u = validEmail(email) ? q.userByEmail.get(email) : null;
-  if (u) {
+  // at most three reset emails an hour to any one address, so the form cannot be used to flood an inbox
+  if (u && !rateLimited("forgot:"+email, 3, 3600000)) {
     const token = genToken();
     q.insertReset.run(sha256(token), u.id, now() + 3600000);  // valid 1 hour
     const link = `${PUBLIC_URL}/reset?token=${token}`;
-    try {
-      await mailer.sendMail({
-        from: `Crown <${MAIL_FROM}>`,
-        to: u.email,
-        subject: "Reset your Crown password",
-        text: `Hi ${u.username},\n\nWe received a request to reset your Crown password. Use the link below within the next hour:\n\n${link}\n\nIf you didn't request this, you can safely ignore this email, your password won't change.\n\nBlackCrown VxJ`,
-        html: `<div style="font-family:Arial,sans-serif;background:#070709;color:#ece7dd;padding:28px;border-radius:14px;max-width:520px;margin:auto">
-          <div style="font-size:20px;font-weight:bold;color:#d4af37;letter-spacing:1px">BLACKCROWN VxJ</div>
-          <h2 style="color:#f5e0a3;margin:18px 0 6px">Reset your password</h2>
-          <p style="color:#bfb9ad;line-height:1.6">Hi ${escapeHtml(u.username)}, we received a request to reset your Crown password. This link is valid for one hour.</p>
-          <p style="margin:22px 0"><a href="${link}" style="background:#d4af37;color:#1a1405;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px;display:inline-block">Reset password</a></p>
-          <p style="color:#5f5b52;font-size:13px;line-height:1.6">If the button doesn't work, paste this into your browser:<br>${link}</p>
-          <p style="color:#5f5b52;font-size:13px">If you didn't request this, ignore this email, your password won't change.</p>
-        </div>`
-      });
-    } catch (e) { console.error("Reset email failed:", e.message); }
+    await sendMail(req, "reset", u.email, "Reset your Crown password",
+      `Hi ${u.username},\n\nWe received a request to reset your Crown password. Use the link below within the next hour:\n\n${link}\n\nIf you didn't request this, you can safely ignore this email, your password won't change.\n\nBlackCrown VxJ`,
+      mailShell("Reset your password",
+        `Hi ${escapeHtml(u.username)}, we received a request to reset your Crown password. This link works for one hour.`,
+        { href: link, label: "Reset password" },
+        `If the button does not work, paste this into your browser:<br>${link}<br><br>If you did not ask for this, ignore this email and your password stays the same.`));
   }
   // Always generic, never reveal whether an email is registered.
   res.json({ ok:true, message:"If that email is registered, a reset link is on its way." });
 });
 
-app.post("/api/reset", (req, res) => {
+app.post("/api/reset", async (req, res) => {
   if (rateLimited("auth:"+clientIp(req), 12, 60000)) return res.status(429).json({ error:"rate", message:"Too many attempts. Try again shortly." });
   const token = String(req.body.token || "");
   const password = String(req.body.password || "");
-  if (password.length < 8) return res.status(400).json({ error:"bad_password", message:"Password must be at least 8 characters." });
+  if (password.length < 8 || password.length > 200) return res.status(400).json({ error:"bad_password", message:"Password must be at least 8 characters." });
   const row = token ? q.getReset.get(sha256(token)) : null;
   if (!row || row.used || row.expires_at < now()) return res.status(400).json({ error:"bad_token", message:"This reset link is invalid or has expired." });
-  q.setPassword.run(bcrypt.hashSync(password, 10), row.user_id);
+  q.setPassword.run(await bcrypt.hash(password, 11), row.user_id);
   q.markResetUsed.run(sha256(token));
   q.delUserSessions.run(row.user_id);   // sign out everywhere after a reset
+  qx.setVerified.run(1, row.user_id);   // the reset link went to the inbox, so the inbox is proven
+  const ru = q.userById.get(row.user_id);
+  if (ru) { fails.delete("lf:" + ru.email); audit(req, "password_reset", ru.email); }
   res.json({ ok:true });
 });
 
@@ -560,7 +932,7 @@ app.put("/api/workspace", (req, res) => {
 });
 
 // ---- first-party page-view beacon: no cookies, no PII, IPs hashed with a daily salt ----
-app.get("/api/beacon", (req, res) => {
+function beacon(req, res) {
   try {
     const ua = String(req.headers["user-agent"] || "");
     if (/bot|crawl|spider|slurp|bingpreview|headless|lighthouse|pingdom|monitor/i.test(ua)) return res.status(204).end();
@@ -574,32 +946,200 @@ app.get("/api/beacon", (req, res) => {
     qa.logEvent.run(now(), p, ref, dayHash(ip));
   } catch (_) {}
   res.status(204).end();
+}
+// navigator.sendBeacon always POSTs. This route used to answer GET only, so page views from
+// real browsers were never counted. Both are accepted now.
+app.get("/api/beacon", beacon);
+app.post("/api/beacon", beacon);
+
+// ---- admin terminal ----
+// Two locks. The account must be on the ADMIN_EMAILS list, AND this browser must have been unlocked
+// within the last ADMIN_HOURS with the password plus a one-time code emailed to that address.
+// A stolen chat cookie on its own opens nothing here.
+function adminSession(req){ const x = getSession(req); return x && isAdmin(x.u) ? x : null; }
+function requireAdmin(req, res){
+  const x = adminSession(req);
+  if (!x || (x.s.admin_until || 0) < now()) { res.status(401).json({ error:"admin_locked", message:"The terminal is locked. Sign in again." }); return null; }
+  return x;
+}
+
+app.get("/api/admin/status", (req, res) => {
+  const x = adminSession(req);
+  const open = !!(x && (x.s.admin_until || 0) > now());
+  res.json({ unlocked: open, until: open ? x.s.admin_until : 0 });
 });
 
-// ---- admin portal (allowlisted by ADMIN_EMAILS) ----
-// ---- admin: permanently delete an account (spam/probe signups) ----
+app.post("/api/admin/login", async (req, res) => {
+  const email = String(req.body.email || "").trim().toLowerCase().slice(0, 254);
+  const r = await checkLogin(req, email, req.body.password);
+  if (!r.u) return res.status(r.status).json(r.body);
+  if (!isAdmin(r.u)) {                                 // same answer as a wrong password: the door does not say who is on the list
+    audit(req, "admin_denied", email, "not an administrator");
+    return res.status(401).json({ error:"bad_creds", message:"Wrong email or password." });
+  }
+  qx.touchLogin.run(now(), r.u.id);
+  const old = parseCookies(req).crown_session; if (old) q.delSession.run(hashTok(old));
+  const token = newSession(res, r.u.id);               // the terminal always gets a fresh session
+  if (ADMIN_2FA && mailer) {
+    const { code } = issueCode(r.u.id, "admin", 10, false);
+    const m = await sendMail(req, "admin_code", r.u.email, "Your Crown admin sign-in code",
+      `Your Crown admin sign-in code is ${code}\n\nIt works for 10 minutes. If you did not just sign in to the admin terminal, change your password now.\n\nBlackCrown VxJ`,
+      mailShell("Admin sign-in code", `Enter this code to open the Crown admin terminal.${codeBox(code)}`, null,
+        "It works for 10 minutes. If you did not just sign in to the admin terminal, someone has your password: change it now."));
+    if (!m.ok) {
+      audit(req, "admin_code_fail", email, m.why);
+      return res.status(502).json({ error:"mail", message:"The sign-in code could not be emailed. Fix the mail service, or set ADMIN_2FA=off in crown.env and restart to sign in with the password alone." });
+    }
+    audit(req, "admin_password_ok", email, "code sent");
+    return res.json({ step:"code", to: maskEmail(r.u.email) });
+  }
+  qx.unlock.run(now() + ADMIN_HOURS * 3600000, hashTok(token));
+  audit(req, "admin_unlock", email, "password only", email);
+  res.json({ step:"done" });
+});
+
+app.post("/api/admin/verify", (req, res) => {
+  if (rateLimited("auth:"+clientIp(req), 12, 60000)) return res.status(429).json({ error:"rate", message:"Too many attempts. Try again shortly." });
+  const x = adminSession(req);
+  if (!x) return res.status(401).json({ error:"admin_locked", message:"Sign in again." });
+  const r = checkCode(x.u.id, "admin", req.body.code);
+  if (r !== "ok") {
+    audit(req, "admin_code_bad", x.u.email, r);
+    return res.status(400).json({ error:"bad_code", reason:r, message: r === "wrong" ? "That code is not right." : r === "locked" ? "Too many wrong tries. Sign in again for a new code." : "That code has expired. Sign in again for a new one." });
+  }
+  qx.unlock.run(now() + ADMIN_HOURS * 3600000, x.s.token);
+  audit(req, "admin_unlock", x.u.email, "password and code", x.u.email);
+  res.json({ ok:true });
+});
+
+app.post("/api/admin/lock", (req, res) => {
+  const x = adminSession(req);
+  if (x) { qx.unlock.run(0, x.s.token); audit(req, "admin_lock", x.u.email, null, x.u.email); }
+  res.json({ ok:true });
+});
+
+// The terminal itself. It is not a public file: the server hands it only to an unlocked admin session.
+app.get("/api/admin/app", (req, res) => {
+  const x = adminSession(req);
+  if (!x || (x.s.admin_until || 0) < now()) return res.redirect(302, "/admin");
+  let html;
+  try { html = fs.readFileSync(path.join(__dirname, "admin-app.tpl"), "utf8"); }
+  catch (_) { return res.status(500).type("text/plain").send("admin-app.tpl is missing next to server.js"); }
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.send(html);
+});
+
+// what each account looks like in the terminal
+function adminUsers(){
+  const t = now();
+  return qx.adminUsers.all({ t, d30: t - 30 * 86400000 }).map(u => Object.assign(u, { admin: ADMIN_EMAILS.includes(String(u.email).toLowerCase()) }));
+}
+const placeholderAddr = e => { const d = String(e).split("@")[1] || ""; return RESERVED_DOMAINS.has(d) || RESERVED_TLDS.test(d) || DISPOSABLE.has(d); };
+
+// Is the room engine really answering, and how old is the Korvus feed? "Configured" is not "working".
+async function liveChecks(){
+  let rooms = null, roomsMs = null;
+  if (ROOMS_KEY) {
+    const t0 = now();
+    try { const r = await fetch(ROOMS_BASE.replace(/\/api\/v1$/, "") + "/api/ping", { signal: AbortSignal.timeout(2500) }); rooms = r.ok; roomsMs = now() - t0; }
+    catch (_) { rooms = false; }
+  }
+  let floorAgeMin = null;
+  try { const ctx = JSON.parse(fs.readFileSync(FLOOR_CONTEXT_PATH, "utf8")); if (ctx && ctx.generated_at) floorAgeMin = Math.round((now() - ctx.generated_at) / 60000); } catch (_) {}
+  return { rooms, roomsMs, floorAgeMin };
+}
+
+app.post("/api/admin/user", async (req, res) => {
+  const x = requireAdmin(req, res); if (!x) return;
+  const id = parseInt(req.body.id, 10);
+  const action = String(req.body.action || "");
+  const t = Number.isFinite(id) ? q.userById.get(id) : null;
+  if (!t) return res.status(404).json({ error:"not_found", message:"No such account." });
+  const targetAdmin = ADMIN_EMAILS.includes(String(t.email).toLowerCase());
+  const self = t.id === x.u.id;
+  let message = "", detail = "";
+  switch (action) {
+    case "verify":    qx.setVerified.run(1, t.id); message = "Marked as confirmed."; break;
+    case "resend": {
+      if (t.email_verified) return res.status(400).json({ error:"already", message:"This address is already confirmed." });
+      const r = await sendVerifyEmail(req, t, true);
+      if (!r.ok) return res.status(502).json({ error:"mail", message:"The email could not be sent (" + r.why + ")." });
+      message = "Confirmation email sent to " + t.email + "."; break;
+    }
+    case "suspend":
+      if (targetAdmin) return res.status(400).json({ error:"protected", message:"Administrator accounts cannot be suspended from here." });
+      qx.setSuspended.run(1, t.id); q.delUserSessions.run(t.id); message = "Suspended and signed out everywhere."; break;
+    case "unsuspend": qx.setSuspended.run(0, t.id); message = "Suspension lifted."; break;
+    case "signout":
+      if (self) qx.delOthers.run(t.id, x.s.token); else q.delUserSessions.run(t.id);
+      message = self ? "Your other devices are signed out." : "Signed out on every device."; break;
+    case "floor": {
+      const on = req.body.value ? 1 : 0; q.setFloor.run(on, t.id); detail = on ? "granted" : "removed";
+      message = on ? "The Floor granted." : "The Floor removed."; break;
+    }
+    case "tier": {
+      const tier = req.body.value === "pro" ? "pro" : "free"; q.setTier.run(tier, t.id); detail = tier;
+      message = tier === "pro" ? "Crowned without charge. Stripe is not involved." : "Set to Free." + (t.stripe_customer_id ? " If a Stripe subscription is still active, cancel it there too." : ""); break;
+    }
+    case "credit": {
+      const usd = Number(req.body.value);
+      if (!Number.isFinite(usd) || usd === 0 || Math.abs(usd) > 500) return res.status(400).json({ error:"bad_amount", message:"Enter an amount between -500 and 500 dollars." });
+      q.addTopup.run(Math.round(usd * CREDIT_TOKENS_PER_USD), t.id); detail = (usd > 0 ? "+" : "") + usd.toFixed(2) + " USD";
+      message = (usd > 0 ? "Added $" : "Removed $") + Math.abs(usd).toFixed(2) + " of credit."; break;
+    }
+    case "reset_usage": q.setTokens.run(0, t.period_start, t.id); message = "This period's usage reset to zero."; break;
+    case "delete":
+      if (targetAdmin) return res.status(400).json({ error:"protected", message:"Administrator accounts cannot be deleted from here." });
+      // Paying customers: deleting the row would not stop Stripe from billing them.
+      if (t.tier === "pro" && t.stripe_customer_id || t.floor && t.stripe_customer_id)
+        return res.status(409).json({ error:"paying", message:"This account may have an active Stripe plan. Cancel it in the Stripe dashboard first, then delete." });
+      // account, sessions, chats, codes and reset tokens go; usage_log and payments stay as the historical ledger
+      db.transaction(() => { qdel.sessions.run(t.id); qdel.workspace.run(t.id); qdel.resets.run(t.id); qc.drop.run(t.id); qdel.user.run(t.id); })();
+      audit(req, "admin_delete", t.email, "id " + t.id, x.u.email);
+      return res.json({ ok:true, deleted:true, message:"Account deleted." });
+    default: return res.status(400).json({ error:"bad_action", message:"Unknown action." });
+  }
+  audit(req, "admin_" + action, t.email, detail, x.u.email);
+  res.json({ ok:true, message, user: adminUsers().find(u => u.id === t.id) || null });
+});
+
+app.post("/api/admin/settings", (req, res) => {
+  const x = requireAdmin(req, res); if (!x) return;
+  const k = String(req.body.key || "");
+  if (!Object.prototype.hasOwnProperty.call(SETTING_DEFAULTS, k)) return res.status(400).json({ error:"bad_key", message:"Unknown switch." });
+  const v = req.body.value ? "1" : "0";
+  qs.set.run(k, v);
+  audit(req, "admin_setting", k, v === "1" ? "on" : "off", x.u.email);
+  res.json({ ok:true, settings: allSettings(), verificationActive: requireVerify() });
+});
+
+// Clear out sign-ups that never confirmed their address. Never touches anyone who paid or holds credit.
+app.post("/api/admin/purge-unverified", (req, res) => {
+  const x = requireAdmin(req, res); if (!x) return;
+  const days = Math.min(365, Math.max(1, parseInt(req.body.days, 10) || 7));
+  const rows = qx.staleUnverified.all(now() - days * 86400000).filter(r => !ADMIN_EMAILS.includes(String(r.email).toLowerCase()));
+  db.transaction(() => { for (const r of rows) { qdel.sessions.run(r.id); qdel.workspace.run(r.id); qdel.resets.run(r.id); qc.drop.run(r.id); qdel.user.run(r.id); } })();
+  audit(req, "admin_purge", rows.length + " accounts", "unconfirmed for " + days + "+ days", x.u.email);
+  res.json({ ok:true, removed: rows.length });
+});
+
+// Panic button: every browser signed in to Crown is signed out, except this one.
+app.post("/api/admin/signout-all", (req, res) => {
+  const x = requireAdmin(req, res); if (!x) return;
+  const n = qx.delAllBut.run(x.s.token).changes;
+  audit(req, "admin_signout_all", n + " sessions", null, x.u.email);
+  res.json({ ok:true, removed: n });
+});
+
 const qdel = {
   sessions:  db.prepare("DELETE FROM sessions WHERE user_id = ?"),
   workspace: db.prepare("DELETE FROM workspaces WHERE user_id = ?"),
   resets:    db.prepare("DELETE FROM password_resets WHERE user_id = ?"),
   user:      db.prepare("DELETE FROM users WHERE id = ?")
 };
-app.post("/api/admin/user-delete", (req, res) => {
-  const me = getSessionUser(req);
-  if (!me) return res.status(401).json({ error:"auth_required", message:"Please log in." });
-  if (!isAdmin(me)) return res.status(403).json({ error:"forbidden", message:"Admin access only." });
-  const email = String(req.body.email || "").trim().toLowerCase();
-  const target = email ? q.userByEmail.get(email) : null;
-  if (!target) return res.status(404).json({ error:"not_found", message:"No account with that email." });
-  if (isAdmin(target)) return res.status(400).json({ error:"protected", message:"Administrator accounts cannot be deleted from here." });
-  // Paying customers: deleting the row would not stop Stripe from billing them.
-  if (target.tier === "pro" || target.floor)
-    return res.status(409).json({ error:"paying", message:"This account has an active paid plan" + (target.tier === "pro" ? " (Crowned)" : " (The Floor)") + ". Cancel it in the Stripe dashboard first, then delete." });
-  // account, sessions, chats and reset tokens go; usage_log and payments stay as the historical ledger
-  db.transaction(() => { qdel.sessions.run(target.id); qdel.workspace.run(target.id); qdel.resets.run(target.id); qdel.user.run(target.id); })();
-  console.log("[admin] account deleted: " + target.email + " (id " + target.id + ") by " + me.email);
-  res.json({ ok:true, deleted: target.email });
-});
 
 // ---- server-to-server numbers for the BlackCrown admin Board ----
 // The admin's agents kept stalling on "Crown post clicks and signups". Same
@@ -625,46 +1165,87 @@ app.get("/api/feed/overview", (req, res) => {
   });
 });
 
-app.get("/api/admin/overview", (req, res) => {
-  const u = getSessionUser(req);
-  if (!u) return res.status(401).json({ error:"auth_required", message:"Please log in." });
-  if (!isAdmin(u)) return res.status(403).json({ error:"forbidden", message:"Admin access only." });
-  const DAY = 86400000;
+app.get("/api/admin/overview", async (req, res) => {
+  const x = requireAdmin(req, res); if (!x) return;
+  const DAY = 86400000, t = now();
   const total = q.countAll.get().c;
   const pro   = q.countPro.get().c;
   const free  = total - pro;
-  const d7    = q.countSince.get(now() - 7  * DAY).c;
-  const d30   = q.countSince.get(now() - 30 * DAY).c;
-  const dayStart = now() - (now() % DAY);
+  const d7    = q.countSince.get(t - 7  * DAY).c;
+  const d30   = q.countSince.get(t - 30 * DAY).c;
+  const dayStart = t - (t % DAY);
   const series = [];
   for (let i = 13; i >= 0; i--) {
     const a0 = dayStart - i * DAY, b0 = a0 + DAY;
     const d = new Date(a0);
     series.push({ d: String(d.getUTCMonth()+1).padStart(2,"0") + "/" + String(d.getUTCDate()).padStart(2,"0"),
-      v: qa.viewsRange.get(a0, b0).c, u: qa.uniqRange.get(a0, b0).c, t: qa.tokRange.get(a0, b0).t });
+      v: qa.viewsRange.get(a0, b0).c, u: qa.uniqRange.get(a0, b0).c, t: qa.tokRange.get(a0, b0).t,
+      s: q.countSince.get(a0).c - q.countSince.get(b0).c });
   }
-  const r30 = qa.paySince.get(now() - 30 * DAY);
+  const r30 = qa.paySince.get(t - 30 * DAY);
   const life = qa.payLife.get();
+  const live = await liveChecks();
+  const users = adminUsers();
+  const counts = Object.fromEntries(qaud.counts.all(t - DAY).map(r => [r.action, r.c]));
+  const anonToday = qx.anonSince.get(dayStart).t;
+  const unverified = qx.countUnverified.get().c;
+  const settings = allSettings();
+  const traffic7 = { views: qa.viewsSince.get(t-7*DAY).c, uniques: qa.uniqSince.get(t-7*DAY).c };
+
+  // Plain-English list of what deserves the owner's eye, worst first.
+  const attention = [];
+  const warn = (level, text) => attention.push({ level, text });
+  if (!mailer) warn("bad", "Email is not configured, so sign-up confirmation and password resets are off.");
+  if (counts.mail_fail) warn("bad", counts.mail_fail + " email" + (counts.mail_fail > 1 ? "s" : "") + " failed to send in the last day. New sign-ups cannot confirm until this is fixed (see the audit trail for the reason).");
+  if (ROOMS_KEY && live.rooms === false) warn("bad", "The room engine is not answering. The Rooms are down for customers.");
+  if (settings.chat_paused) warn("bad", "Crown is paused: no one but you can chat.");
+  if (!settings.signups_open) warn("warn", "Sign-ups are closed.");
+  if (!settings.require_verification) warn("warn", "Email confirmation is switched off, so any address can open an account.");
+  if (!STRIPE_WHSEC && stripe) warn("warn", "Stripe has no webhook secret, so payments will not unlock accounts.");
+  if (live.floorAgeMin !== null && live.floorAgeMin > FLOOR_MAX_AGE_MIN) warn("warn", "The Korvus feed for The Floor is " + live.floorAgeMin + " minutes old. The Floor is answering without live data.");
+  if ((counts.login_fail || 0) + (counts.login_locked || 0) >= 20) warn("warn", ((counts.login_fail || 0) + (counts.login_locked || 0)) + " failed sign-in attempts in the last day.");
+  if (anonToday >= ANON_DAILY_CAP * 0.8) warn("warn", "Visitors without an account have used " + Math.round(anonToday / ANON_DAILY_CAP * 100) + "% of today's free trial budget.");
+  const placeholders = users.filter(u => placeholderAddr(u.email));
+  if (placeholders.length) warn("warn", placeholders.length + " account" + (placeholders.length > 1 ? "s use" : " uses") + " a placeholder address (" + placeholders.slice(0, 3).map(u => u.email).join(", ") + "). These are test sign-ups and can be deleted.");
+  const staleUnv = users.filter(u => !u.email_verified && u.created_at < t - 7 * DAY).length;
+  if (staleUnv) warn("info", staleUnv + " unconfirmed account" + (staleUnv > 1 ? "s are" : " is") + " more than a week old. Controls has a one-click clean-up.");
+  if (!traffic7.uniques) warn("info", "No visitors were recorded in the last 7 days.");
+  if (!ADMIN_2FA) warn("info", "The emailed admin code is switched off (ADMIN_2FA=off). The terminal opens with the password alone.");
+
   res.json({
-    statuses: { anthropic:!!KEY, stripe:!!stripe, priceSet:!!STRIPE_PRICE, images:!!IMAGE_KEY, db:true, rooms:!!ROOMS_KEY, floorFeed:fs.existsSync(FLOOR_CONTEXT_PATH), email:!!mailer },
-    stats:    { total, pro, free, signups7d:d7, signups30d:d30, conversionPct: total ? Math.round((pro/total)*1000)/10 : 0 },
+    me: { email: x.u.email, username: x.u.username, until: x.s.admin_until, twoFactor: ADMIN_2FA && !!mailer },
+    statuses: { anthropic:!!KEY, stripe:!!stripe, priceSet:!!STRIPE_PRICE, webhook:!!STRIPE_WHSEC, images:!!IMAGE_KEY, db:true,
+                roomsSet:!!ROOMS_KEY, rooms:live.rooms, roomsMs:live.roomsMs, floorFeed:fs.existsSync(FLOOR_CONTEXT_PATH), floorAgeMin:live.floorAgeMin, floorMaxMin:FLOOR_MAX_AGE_MIN, email:!!mailer },
+    stats:    { total, pro, free, signups7d:d7, signups30d:d30, conversionPct: total ? Math.round((pro/total)*1000)/10 : 0, unverified, suspended: qx.countSuspended.get().c },
     revenue:  { proCount:pro, pricePerMonth:PRO_PRICE_USD, mrr: Math.round(pro*PRO_PRICE_USD*100)/100, annualRunRate: Math.round(pro*PRO_PRICE_USD*12*100)/100, currency:"USD" },
     traffic: {
       today:  { views: qa.viewsSince.get(dayStart).c, uniques: qa.uniqSince.get(dayStart).c },
-      d7:     { views: qa.viewsSince.get(now()-7*DAY).c,  uniques: qa.uniqSince.get(now()-7*DAY).c },
-      d30:    { views: qa.viewsSince.get(now()-30*DAY).c, uniques: qa.uniqSince.get(now()-30*DAY).c },
-      series, topPaths: qa.topPaths.all(now()-30*DAY), topRefs: qa.topRefs.all(now()-30*DAY)
+      d7:     traffic7,
+      d30:    { views: qa.viewsSince.get(t-30*DAY).c, uniques: qa.uniqSince.get(t-30*DAY).c },
+      series, topPaths: qa.topPaths.all(t-30*DAY), topRefs: qa.topRefs.all(t-30*DAY)
     },
     usage: {
-      today: qa.tokSince.get(dayStart), d30: qa.tokSince.get(now()-30*DAY),
-      byKind30: qa.tokByKind.all(now()-30*DAY),
-      activeToday: qa.activeSince.get(dayStart).c, active7d: qa.activeSince.get(now()-7*DAY).c
+      today: qa.tokSince.get(dayStart), d30: qa.tokSince.get(t-30*DAY),
+      byKind30: qa.tokByKind.all(t-30*DAY),
+      activeToday: qa.activeSince.get(dayStart).c, active7d: qa.activeSince.get(t-7*DAY).c,
+      anonToday, anonDailyCap: ANON_DAILY_CAP
     },
     receipts: {
-      d30: { cents: r30.s, count: r30.c }, byKind30: qa.payByKind.all(now()-30*DAY),
+      d30: { cents: r30.s, count: r30.c }, byKind30: qa.payByKind.all(t-30*DAY),
       lifetime: { cents: life.s, count: life.c }, recent: qa.payRecent.all()
     },
-    users:    q.adminUsers.all()
+    security: {
+      failedLogins24h: (counts.login_fail || 0) + (counts.login_locked || 0), lockouts24h: counts.login_locked || 0,
+      blockedSignups24h: counts.signup_blocked || 0, blockedOrigins24h: counts.origin_block || 0,
+      mailSent24h: counts.mail_sent || 0, mailFailed24h: counts.mail_fail || 0,
+      adminDenied24h: (counts.admin_denied || 0) + (counts.admin_code_bad || 0),
+      sessions: qx.liveSessions.get(t).c, unverified
+    },
+    limits: { free: FREE_LIMIT, anon: ANON_LIMIT, proFairUse: PRO_FAIR_USE, tokensPerUsd: CREDIT_TOKENS_PER_USD, adminHours: ADMIN_HOURS, verifyMinutes: VERIFY_MIN, mailDailyCap: MAIL_DAILY_CAP },
+    settings, verificationActive: requireVerify(),
+    attention,
+    audit: qaud.recent.all(120),
+    users
   });
 });
 
@@ -674,12 +1255,18 @@ app.post("/api/chat", async (req, res) => {
   if (!KEY) return res.status(500).json({ error:"no_key", message:"ANTHROPIC_API_KEY not set on the server." });
 
   const u = getSessionUser(req);
+  if (pausedBlock(u, res) || verifyBlock(u, res)) return;
   let tier, limit, used, apply;
   if (u) {
     tier = effectiveTier(u); limit = userLimit(u); used = u.tokens_used;
     apply = n => q.addTokens.run(n, u.id);
   } else {
-    const ip = clientIp(req);
+    if (!flag("anon_trial")) return res.status(401).json({ error:"auth_required", message:"Create a free account to start chatting with Crown." });
+    // One shared daily budget for everyone without an account, so no crowd of addresses can run up the model bill.
+    const dayStart = now() - (now() % 86400000);
+    if (qx.anonSince.get(dayStart).t >= ANON_DAILY_CAP)
+      return res.status(402).json({ error:"limit", tier:"free", used:ANON_LIMIT, limit:ANON_LIMIT, message:"The free trial is at capacity for today. Create a free account to keep going." });
+    const ip = anonKey(clientIp(req));
     tier = "free"; limit = ANON_LIMIT;
     let a = q.anonGet.get(ip);
     if (a && now() - a.period_start >= PERIOD_MS) a = null;
@@ -697,10 +1284,19 @@ app.post("/api/chat", async (req, res) => {
   try {
     const messages = sanitizeMessages(req.body.messages);
     if (!messages.length) return res.status(400).json({ error:"empty", message:"Nothing to send." });
+    // Free and trial conversations are text only and bounded, so one request cannot overshoot the allowance.
+    if (tier !== "pro") {
+      if (messages.some(m => Array.isArray(m.content) && m.content.some(b => b.type !== "text")))
+        return res.status(403).json({ error:"pro_only", message:"File uploads are a Crowned feature." });
+      const chars = messages.reduce((n, m) => n + (typeof m.content === "string" ? m.content.length : m.content.reduce((k, b) => k + (b.text || "").length, 0)), 0);
+      if (chars > (u ? FREE_MAX_CHARS : ANON_MAX_CHARS))
+        return res.status(413).json({ error:"too_long", message: u ? "This conversation is too long for the free allowance. Start a new chat, or get Crowned." : "This conversation is too long for the free trial. Create a free account to keep going." });
+    }
 
     // Web access: only for Pro (search costs ~$10/1k on top of tokens) and only when the user toggles it on.
     const useWeb = req.body.web === true && tier === "pro";
-    const payload = { model:MODEL, max_tokens:2048, system:SYSTEM, messages, stream:true };
+    const maxOut = tier === "pro" ? 2048 : Math.max(256, Math.min(2048, limit - used));
+    const payload = { model:MODEL, max_tokens:maxOut, system:SYSTEM, messages, stream:true };
     if (useWeb) payload.tools = [{ type:"web_search_20250305", name:"web_search", max_uses:5 }];
 
     const callModel = body => fetch("https://api.anthropic.com/v1/messages", {
@@ -724,7 +1320,7 @@ app.post("/api/chat", async (req, res) => {
       let detail; try { detail = await upstream.json(); } catch { detail = await upstream.text().catch(() => ""); }
       const msg = detail && detail.error && detail.error.message ? detail.error.message : ("Model request failed (" + upstream.status + ")");
       console.error("[chat] Anthropic error " + upstream.status + ": " + msg);
-      return res.status(502).json({ error:"model_error", message: msg, detail });
+      return res.status(502).json({ error:"model_error", message:"Crown could not reach the model just now. Try again in a moment." });
     }
 
     // ---- Server-Sent Events stream back to the browser ----
@@ -795,8 +1391,9 @@ app.post("/api/chat", async (req, res) => {
     send({ done:true, usage:{ tier, used:nowUsed, limit, remaining:Math.max(0, limit - nowUsed) }, sources });
     res.end();
   } catch (e) {
-    if (res.headersSent) { try { res.write("data: " + JSON.stringify({ error:"server_error", message:e.message }) + "\n\n"); } catch {} res.end(); }
-    else res.status(500).json({ error:"server_error", message:e.message });
+    console.error("[chat] " + ((e && e.stack) || e));
+    if (res.headersSent) { try { res.write("data: " + JSON.stringify({ error:"server_error", message:"Something went wrong on our side." }) + "\n\n"); } catch {} res.end(); }
+    else res.status(500).json({ error:"server_error", message:"Something went wrong on our side." });
   }
 });
 
@@ -832,6 +1429,7 @@ app.post("/api/room-chat", async (req, res) => {
 
   const u = getSessionUser(req);
   if (!u) return res.status(401).json({ error:"auth_required", message:"Please log in first." });
+  if (pausedBlock(u, res) || verifyBlock(u, res)) return;
 
   const room = String(req.body.room || "").trim().toLowerCase();
   if (!ROOM_SLUGS.includes(room)) return res.status(400).json({ error:"bad_room", message:"Unknown room." });
@@ -983,7 +1581,7 @@ app.post("/api/room-chat", async (req, res) => {
     if (!upstream.ok || !data || data.error) {
       const msg = (data && (data.error || data.message)) || ("Room request failed (" + upstream.status + ")");
       console.error("[room-chat] " + room + ": " + (typeof msg === "string" ? msg : JSON.stringify(msg)));
-      return res.status(502).json({ error:"room_error", message: typeof msg === "string" ? msg : "The room did not answer." });
+      return res.status(502).json({ error:"room_error", message:"The room did not answer. Try again in a moment." });
     }
 
     // Deep-Logic thinks out loud in <think> blocks. Users get the answer, not the monologue.
@@ -1077,6 +1675,7 @@ app.post("/api/cowork", async (req, res) => {
 
   const u = getSessionUser(req);
   if (!u) return res.status(401).json({ error: "auth_required", message: "Please log in to use Co-Work." });
+  if (pausedBlock(u, res) || verifyBlock(u, res)) return;
 
   // Co-Work lives in the Unfiltered room, which is Crowned-only. Admins pass.
   if (effectiveTier(u) !== "pro")
@@ -1210,8 +1809,9 @@ app.post("/api/image", async (req, res) => {
   if (!IMAGE_KEY) return res.status(503).json({ error:"image_unconfigured", message:"Image generation is not set up on the server yet." });
   const u = getSessionUser(req);
   if (!u) return res.status(401).json({ error:"auth_required", message:"Please log in first." });
+  if (pausedBlock(u, res) || verifyBlock(u, res)) return;
   if (effectiveTier(u) !== "pro") return res.status(403).json({ error:"pro_only", message:"Image generation is a Pro feature." });
-  const prompt = String(req.body.prompt || "").trim();
+  const prompt = String(req.body.prompt || "").trim().slice(0, 2000);
   if (!prompt) return res.status(400).json({ error:"no_prompt", message:"Describe the image you want." });
   try {
     const image = IMAGE_PROVIDER === "openai" ? await generateOpenAI(prompt) : await generatePicsart(prompt);
@@ -1219,7 +1819,7 @@ app.post("/api/image", async (req, res) => {
     res.json({ image });
   } catch (e) {
     console.error("Image error:", e.message);
-    res.status(502).json({ error:"image_error", message:e.message });
+    res.status(502).json({ error:"image_error", message:"The image could not be made this time. Try again." });
   }
 });
 
@@ -1232,6 +1832,7 @@ app.post("/api/room-image", async (req, res) => {
   if (!ROOMS_KEY) return res.status(503).json({ error:"rooms_unconfigured", message:"The Rooms are not open yet." });
   const u = getSessionUser(req);
   if (!u) return res.status(401).json({ error:"auth_required", message:"Please log in first." });
+  if (pausedBlock(u, res) || verifyBlock(u, res)) return;
   const room = String(req.body.room || "the-floor").trim().toLowerCase();
   if (!ROOM_SLUGS.includes(room)) return res.status(400).json({ error:"bad_room", message:"Unknown room." });
   if (room === "the-floor") {
@@ -1297,7 +1898,7 @@ app.post("/api/room-image", async (req, res) => {
     res.json({ image, spec });
   } catch (e) {
     console.error("[room-image] " + e.message);
-    res.status(502).json({ error:"image_error", message:e.message });
+    res.status(502).json({ error:"image_error", message:"The image could not be made this time. Try again." });
   }
 });
 
@@ -1311,6 +1912,7 @@ app.post("/api/checkout", async (req, res) => {
   if (!stripe || !STRIPE_PRICE) return res.status(503).json({ error:"stripe_unconfigured", message:"Stripe is not set up on the server yet." });
   const u = getSessionUser(req);
   if (!u) return res.status(401).json({ error:"auth_required", message:"Please log in first." });
+  if (verifyBlock(u, res)) return;
   try {
     const price = await resolvePriceId();
     if (!price) return res.status(503).json({ error:"no_price", message:"No active price found for the configured Stripe product." });
@@ -1325,13 +1927,14 @@ app.post("/api/checkout", async (req, res) => {
       cancel_url:`${PUBLIC_URL}/chat?checkout=cancel`
     });
     res.json({ url: session.url });
-  } catch (e) { console.error("Checkout error:", e.message); res.status(500).json({ error:"checkout_failed", message:e.message }); }
+  } catch (e) { console.error("Checkout error:", e.message); res.status(500).json({ error:"checkout_failed", message:"Checkout could not be started. Try again in a moment." }); }
 });
 // ---- token top-ups: one-time Stripe payment, credited by the webhook within seconds ----
 app.post("/api/topup", async (req, res) => {
   if (!stripe) return res.status(503).json({ error:"stripe_unconfigured", message:"Stripe is not set up on the server yet." });
   const u = getSessionUser(req);
   if (!u) return res.status(401).json({ error:"auth_required", message:"Please log in first." });
+  if (verifyBlock(u, res)) return;
   const pack = TOPUP_PACKS[String(req.body.pack || "")];
   if (!pack) return res.status(400).json({ error:"bad_pack", message:"Unknown token pack." });
   try {
@@ -1347,7 +1950,7 @@ app.post("/api/topup", async (req, res) => {
       cancel_url: `${PUBLIC_URL}/chat?checkout=cancel`
     });
     res.json({ url: session.url });
-  } catch (e) { console.error("Topup error:", e.message); res.status(500).json({ error:"topup_failed", message:e.message }); }
+  } catch (e) { console.error("Topup error:", e.message); res.status(500).json({ error:"topup_failed", message:"The purchase could not be started. Try again in a moment." }); }
 });
 
 app.post("/api/portal", async (req, res) => {
@@ -1360,7 +1963,27 @@ app.post("/api/portal", async (req, res) => {
     if (!customerId) return res.status(404).json({ error:"no_customer", message:"No subscription found yet." });
     const session = await stripe.billingPortal.sessions.create({ customer:customerId, return_url:`${PUBLIC_URL}/chat` });
     res.json({ url: session.url });
-  } catch (e) { console.error("Portal error:", e.message); res.status(500).json({ error:"portal_failed", message:e.message }); }
+  } catch (e) { console.error("Portal error:", e.message); res.status(500).json({ error:"portal_failed", message:"The billing portal could not be opened. Try again in a moment." }); }
 });
+
+// ---- housekeeping: expired sign-ins and codes are removed hourly, the audit trail stays a fixed size ----
+function housekeeping(){
+  try { qx.sweepSessions.run(now()); qc.sweep.run(now() - 86400000); qaud.trim.run(); } catch (e) { console.error("[housekeeping] " + e.message); }
+  const t = now(); for (const [k, v] of fails) if (t > v.reset) fails.delete(k);
+}
+housekeeping();
+const hk = setInterval(housekeeping, 3600000); if (hk.unref) hk.unref();
+
+// ---- last stops: unknown API paths, and any error from any route above ----
+app.use("/api", (_req, res) => res.status(404).json({ error:"not_found", message:"No such endpoint." }));
+app.use((err, req, res, _next) => {
+  if (res.headersSent) { try { res.end(); } catch (_) {} return; }
+  const code = err && (err.status || err.statusCode);
+  if (code === 413) return res.status(413).json({ error:"too_large", message:"That request is too large." });
+  if (code === 400 || (err && err.type === "entity.parse.failed")) return res.status(400).json({ error:"bad_request", message:"That request could not be read." });
+  console.error("[error] " + req.method + " " + req.originalUrl + ": " + ((err && err.stack) || err));
+  res.status(500).json({ error:"server_error", message:"Something went wrong on our side." });
+});
+process.on("unhandledRejection", e => console.error("[unhandledRejection] " + ((e && e.stack) || e)));
 
 app.listen(PORT, "127.0.0.1", () => console.log(`Crown backend on 127.0.0.1:${PORT} | model ${MODEL} | stripe ${!!stripe} | db ${DB_PATH}`));
