@@ -166,3 +166,15 @@ Check-up and fixes, run on the box:
     bash harden-apply.sh     # applies the lines marked [apply]: file permissions,
                              # nginx security headers, nightly database backup,
                              # automatic security updates
+
+## Karasu's reader (optional)
+
+Karasu has Crown write its desk reads and approve them. The room engine stays private, so Karasu
+asks through one keyed door on server.js: `POST /api/feed/read`. It is off until the key is set.
+
+    # /etc/crown/crown.env
+    KARASU_READER_KEY=              # openssl rand -hex 24. The same value goes in Karasu's .env as CROWN_KEY
+    KARASU_READER_ROOM=deep-logic   # optional: the room that writes
+
+Then `sudo systemctl restart crown`. The door reaches that one room only, bills no account, keeps
+no chat thread and allows 120 questions an hour. Karasu sets `CROWN_URL=https://blackcrown-intelligence.com`.
