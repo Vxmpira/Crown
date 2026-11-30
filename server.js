@@ -1165,6 +1165,44 @@ app.get("/api/feed/overview", (req, res) => {
   });
 });
 
+// ---- server-to-server: Karasu's reader asks one room one question ----
+// Karasu has Crown write its desk reads and approve them. The room engine is never exposed, so Karasu
+// asks through this one door: KARASU_READER_KEY in this box's crown.env, and the same value as
+// CROWN_KEY in Karasu's .env. Off when unset. It reaches a single room (KARASU_READER_ROOM, default
+// deep-logic), bills no account, and keeps no thread: every question is its own session.
+const KARASU_ROOM = String(process.env.KARASU_READER_ROOM || "deep-logic").trim().toLowerCase().replace(/[^a-z0-9-]/g, "");
+app.post("/api/feed/read", async (req, res) => {
+  const want = String(process.env.KARASU_READER_KEY || ""), got = String(req.get("x-karasu-key") || "");
+  if (want.length < 24 || got.length !== want.length || !crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want)))
+    return res.status(403).json({ error:"forbidden" });
+  if (!ROOMS_KEY || !KARASU_ROOM) return res.status(503).json({ error:"rooms_off", message:"The room engine is not set up on this box." });
+  if (rateLimited("karasu-read", 120, 3600000)) return res.status(429).json({ error:"rate", message:"Too many reads this hour." });
+  const message = typeof req.body.message === "string" ? req.body.message : "";
+  const tag = String(req.body.tag || "read").replace(/[^\w-]/g, "").slice(0, 40) || "read";
+  if (message.length < 20 || message.length > 24000) return res.status(400).json({ error:"bad_message", message:"Send a message of 20 to 24,000 characters." });
+  try {
+    const upstream = await fetch(`${ROOMS_BASE}/workspace/${KARASU_ROOM}/chat`, {
+      method: "POST",
+      headers: { "content-type":"application/json", "authorization":"Bearer " + ROOMS_KEY },
+      body: JSON.stringify({ message, mode:"chat", sessionId:`karasu-${tag}-${now()}` }),
+      signal: AbortSignal.timeout(110000)   // nginx gives up at 120s, so answer first
+    });
+    const data = await upstream.json().catch(() => null);
+    if (!upstream.ok || !data || data.error) {
+      const msg = (data && (data.error || data.message)) || ("Room request failed (" + upstream.status + ")");
+      console.error("[feed/read] " + KARASU_ROOM + ": " + (typeof msg === "string" ? msg : JSON.stringify(msg)).slice(0, 200));
+      return res.status(502).json({ error:"room_error", message:"The room did not answer." });
+    }
+    const text = String(data.textResponse || "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+    if (!text) return res.status(502).json({ error:"room_empty", message:"The room returned an empty answer." });
+    res.json({ text, room: KARASU_ROOM });
+  } catch (e) {
+    const slow = e && e.name === "TimeoutError";
+    console.error("[feed/read] " + (slow ? "timed out" : String((e && e.message) || e).slice(0, 160)));
+    res.status(slow ? 504 : 502).json({ error: slow ? "room_timeout" : "room_error", message: slow ? "The room took too long to answer." : "The room could not be reached." });
+  }
+});
+
 app.get("/api/admin/overview", async (req, res) => {
   const x = requireAdmin(req, res); if (!x) return;
   const DAY = 86400000, t = now();
