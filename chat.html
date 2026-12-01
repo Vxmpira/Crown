@@ -1157,7 +1157,7 @@ function renderAccount(){
         </div>
         <div class="hint" id="pwHint" style="margin-top:8px"></div>
         <button class="btn btn-gold" id="savePwBtn" disabled onclick="changePassword()">Update password</button>
-        <div class="sec-link">Forgot your current password? <a href="/reset">Email me a reset link</a></div>
+        <div class="sec-link">Forgot your current password? <a href="#" role="button" onclick="emailResetLink(this);return false">Email me a reset link</a></div>
       </div>`;
   }
   $("acctBody").innerHTML = ident + tabBar + `<div class="acct-pane">${pane}</div>`;
@@ -1413,6 +1413,21 @@ function forgotPassword(){
     const { d } = await apiPost("/api/forgot", { email:em });
     toast(d.message || "If that email is registered, a reset link is on its way.");
   });
+}
+/* the reset link in the account panel: ask the server to email it to the signed-in address.
+   It used to be a plain link to /reset, which has no token to show, so it only ever said "Reset link invalid" and no email was asked for. */
+async function emailResetLink(el){
+  const em=(S.account&&S.account.email||"").trim().toLowerCase();
+  if(!em){ toast("Log in first"); return; }
+  if(IS_PREVIEW){ toast("Reset emails are sent from your live site"); return; }
+  if(el.dataset.busy) return; el.dataset.busy="1"; const was=el.textContent; el.textContent="Sending";
+  try{
+    const { ok, d } = await apiPost("/api/forgot", { email:em });
+    const sent = ok && !d.error;
+    el.textContent = sent ? "Sent. Check your inbox" : was;
+    toast(sent ? "A reset link is on its way to " + em + ". It works for one hour." : (d.message || "That did not work. Try again shortly."));
+    if(!sent) delete el.dataset.busy;
+  }catch(e){ el.textContent=was; delete el.dataset.busy; toast("That did not work. Try again shortly."); }
 }
 function openLogin(){ $("loginModal").classList.add("show"); setURL("/login"); setTimeout(()=>$("li-email").focus(),60); }
 function closeLogin(){ $("loginModal").classList.remove("show"); ["lf-email","lf-pass"].forEach(id=>$(id).classList.remove("bad")); setURL("/chat"); }
