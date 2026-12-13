@@ -93,6 +93,8 @@ const FLOOR_CONTEXT_PATH = process.env.FLOOR_CONTEXT_PATH || "/var/lib/crown/flo
 // instead of relying on the room engine's attachment support (release-proof).
 const OPENROUTER_KEY = process.env.OPENROUTER_API_KEY || "";
 const VISION_MODEL   = process.env.VISION_MODEL || "google/gemini-4-argon";
+// Only route to OpenRouter providers that do not collect or train on prompts.
+const OR_PRIVACY = { data_collection: "deny" };
 const VISUAL_PERSONA = "You are Room 03: Visual Analysis, inside Crown by BlackCrown VxJ. The user shows you charts, screenshots, photos, and documents. Work from what you actually SEE, not just what the user describes. Read axes, labels, numbers, and fine print. Describe what is present, extract the data, then analyze it. If the image is unclear or something is unreadable, say exactly what you cannot make out. Never mention which underlying model you are.";
 const FLOOR_MAX_AGE_MIN  = parseInt(process.env.FLOOR_MAX_AGE_MIN || "30", 10); // older than this = feed treated as offline
 
@@ -1535,6 +1537,7 @@ app.post("/api/room-chat", async (req, res) => {
                      "HTTP-Referer":"https://blackcrown-intelligence.com", "X-Title":"Crown Floor Chart Desk" },
           body: JSON.stringify({
             model: VISION_MODEL, max_tokens: 1400, temperature: 0.2,
+            provider: OR_PRIVACY,
             messages: [
               { role:"system", content: "You are the chart desk's eyes at a trading firm. Describe what is in the image in extreme, exhaustive detail for an analyst who cannot see it: the instrument and ticker if visible, timeframe, every readable price level and axis value, candle structure and notable patterns, trend lines, indicators and their readings, volume, annotations, and any text on screen. If it is not a chart, describe it with the same precision. Report only what is visible; no trading advice, no interpretation beyond what the image shows." },
               { role:"user", content: [
@@ -1574,6 +1577,7 @@ app.post("/api/room-chat", async (req, res) => {
                    "HTTP-Referer":"https://blackcrown-intelligence.com", "X-Title":"Crown Visual Analysis" },
         body: JSON.stringify({
           model: VISION_MODEL, max_tokens: 1200, temperature: 0.4,
+          provider: OR_PRIVACY,
           messages: [
             { role:"system", content: VISUAL_PERSONA },
             { role:"user", content: [
