@@ -18,6 +18,9 @@
  *   SERVERAI_DB             optional, defaults to /var/lib/crown/serverai.db
  *   SERVERAI_MAX_TOKENS     optional, defaults to 700
  *   SERVERAI_CONTEXT_DEPTH  optional, defaults to 10 messages per thread
+ *   OPENROUTER_API_KEY      optional, already present for Crown; when set, a failed Anthropic call
+ *                           (for example, out of credits) falls back to OpenRouter
+ *   SERVERAI_FALLBACK_MODEL optional, OpenRouter model for that fallback (default below)
  */
 const fs   = require("fs");
 const path = require("path");
@@ -37,13 +40,15 @@ const CHUNK_LIMIT   = 1900;   // per-message ceiling, Discord hard-caps content 
 const MAX_CHUNKS    = 5;      // safety ceiling so one answer can never flood the channel
 const WEB_ENABLED   = (process.env.SERVERAI_WEB || "on").toLowerCase() !== "off";
 const WEB_MAX_USES  = parseInt(process.env.SERVERAI_WEB_MAX_USES || "3", 10);
+const OR_KEY        = process.env.OPENROUTER_API_KEY || "";
+const OR_MODEL      = process.env.SERVERAI_FALLBACK_MODEL || "deepseek/deepseek-v4-flash";
 
 const CHANNELS = buildChannels(process.env);   // channel id -> voice + answer mode, see serverai_channels.js
 
 // built per call so the assistant always knows today's date, plus web guidance when enabled
-function systemNow(system) {
+function systemNow(system, webOn = WEB_ENABLED) {
   const today = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "long", year: "numeric", month: "long", day: "numeric" }).format(new Date());
-  const web = WEB_ENABLED ? " You can search the web when a question needs current or outside information; ground those answers in what you find and mention the source briefly." : "";
+  const web = webOn ? " You can search the web when a question needs current or outside information; ground those answers in what you find and mention the source briefly." : "";
   return system + web + " Today's date is " + today + ", New York time.";
 }
 
@@ -129,8 +134,41 @@ function splitMessage(text, limit) {
   return out;
 }
 
-// ---- the model call, same shape as the Crown backend uses ----
+// ---- fallback: OpenRouter, only providers that do not collect or train on prompts ----
+async function askOpenRouter(messages, system) {
+  const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json", "authorization": "Bearer " + OR_KEY,
+               "HTTP-Referer": "https://blackcrown-intelligence.com", "X-Title": "Eclipse-X Server AI" },
+    body: JSON.stringify({
+      model: OR_MODEL, max_tokens: MAX_TOKENS, temperature: 0.5,
+      provider: { data_collection: "deny" },
+      messages: [{ role: "system", content: system }, ...messages]
+    })
+  });
+  if (!r.ok) {
+    const detail = await r.text().catch(() => "");
+    throw new Error("OpenRouter " + r.status + ": " + detail.slice(0, 300));
+  }
+  const data = await r.json();
+  const msg = data.choices && data.choices[0] && data.choices[0].message;
+  return String((msg && msg.content) || "").trim();
+}
+
+// Anthropic first; if it fails and an OpenRouter key is set, answer from there instead.
 async function askModel(messages, system) {
+  try {
+    return await askAnthropic(messages, system);
+  } catch (err) {
+    if (!OR_KEY) throw err;
+    console.error("[serverai] " + err.message.slice(0, 200) + " -> falling back to OpenRouter " + OR_MODEL);
+    const offline = " You cannot look anything up right now, so if a question needs a live price or breaking news, say plainly that you cannot see it and suggest checking a live chart or news source.";
+    return await askOpenRouter(messages, systemNow(system, false) + offline);
+  }
+}
+
+// ---- the model call, same shape as the Crown backend uses ----
+async function askAnthropic(messages, system) {
   const payload = { model: MODEL, max_tokens: MAX_TOKENS, system: systemNow(system), messages };
   if (WEB_ENABLED) payload.tools = [{ type: "web_search_20250305", name: "web_search", max_uses: WEB_MAX_USES }];
   const call = body => fetch("https://api.anthropic.com/v1/messages", {
