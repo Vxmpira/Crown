@@ -53,7 +53,7 @@ function systemNow(system, webOn = WEB_ENABLED) {
 }
 
 if (!DISCORD_TOKEN) { console.error("[serverai] SERVERAI_DISCORD_TOKEN is not set in /etc/crown/crown.env"); process.exit(1); }
-if (!KEY)           { console.error("[serverai] ANTHROPIC_API_KEY is not set in /etc/crown/crown.env");      process.exit(1); }
+if (!KEY && !OR_KEY) { console.error("[serverai] neither ANTHROPIC_API_KEY nor OPENROUTER_API_KEY is set in /etc/crown/crown.env"); process.exit(1); }
 
 // ---- quota database (its own file, same conventions as crown.db) ----
 const DB_PATH = process.env.SERVERAI_DB || "/var/lib/crown/serverai.db";
@@ -134,18 +134,32 @@ function splitMessage(text, limit) {
   return out;
 }
 
-// ---- fallback: OpenRouter, only providers that do not collect or train on prompts ----
-async function askOpenRouter(messages, system) {
-  const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+// ---- OpenRouter, only providers that do not collect or train on prompts ----
+// Web search uses OpenRouter's web plugin (a few results per question, billed by OpenRouter);
+// if the plugin is refused the question is retried once without it.
+const OFFLINE_NOTE = " You cannot look anything up right now, so if a question needs a live price or breaking news, say plainly that you cannot see it and suggest checking a live chart or news source.";
+async function askOpenRouter(messages, base, web) {
+  const system = web ? systemNow(base, true) : systemNow(base, false) + OFFLINE_NOTE;
+  const body = {
+    model: OR_MODEL, max_tokens: MAX_TOKENS, temperature: 0.5,
+    provider: { data_collection: "deny" },
+    messages: [{ role: "system", content: system }, ...messages]
+  };
+  if (web) body.plugins = [{ id: "web", max_results: WEB_MAX_USES }];
+  const call = b => fetch("https://openrouter.ai/api/v1/chat/completions", {
     method: "POST",
     headers: { "content-type": "application/json", "authorization": "Bearer " + OR_KEY,
                "HTTP-Referer": "https://blackcrown-intelligence.com", "X-Title": "Eclipse-X Server AI" },
-    body: JSON.stringify({
-      model: OR_MODEL, max_tokens: MAX_TOKENS, temperature: 0.5,
-      provider: { data_collection: "deny" },
-      messages: [{ role: "system", content: system }, ...messages]
-    })
+    body: JSON.stringify(b)
   });
+  let r = await call(body);
+  if (!r.ok && body.plugins) {
+    const errText = await r.text().catch(() => "");
+    console.error("[serverai] OpenRouter web plugin rejected (" + r.status + "), retrying without it: " + errText.slice(0, 200));
+    delete body.plugins;
+    body.messages[0].content = systemNow(base, false) + OFFLINE_NOTE;
+    r = await call(body);
+  }
   if (!r.ok) {
     const detail = await r.text().catch(() => "");
     throw new Error("OpenRouter " + r.status + ": " + detail.slice(0, 300));
@@ -156,15 +170,23 @@ async function askOpenRouter(messages, system) {
 }
 
 // Anthropic first; if it fails and an OpenRouter key is set, answer from there instead.
+// After a billing error (credits out) Anthropic is skipped for a while, so members don't
+// wait on two failed calls every time. It is tried again on its own once the pause ends.
+const ANTHROPIC_PAUSE_MS = parseInt(process.env.SERVERAI_ANTHROPIC_PAUSE_MIN || "60", 10) * 60000;
+let anthropicPausedUntil = 0;
+const isBillingError = msg => /credit balance|billing|insufficient|quota/i.test(msg);
+
 async function askModel(messages, system) {
-  try {
-    return await askAnthropic(messages, system);
-  } catch (err) {
-    if (!OR_KEY) throw err;
-    console.error("[serverai] " + err.message.slice(0, 200) + " -> falling back to OpenRouter " + OR_MODEL);
-    const offline = " You cannot look anything up right now, so if a question needs a live price or breaking news, say plainly that you cannot see it and suggest checking a live chart or news source.";
-    return await askOpenRouter(messages, systemNow(system, false) + offline);
+  if (KEY && !(OR_KEY && Date.now() < anthropicPausedUntil)) {
+    try {
+      return await askAnthropic(messages, system);
+    } catch (err) {
+      if (!OR_KEY) throw err;
+      if (isBillingError(err.message)) anthropicPausedUntil = Date.now() + ANTHROPIC_PAUSE_MS;
+      console.error("[serverai] " + err.message.slice(0, 200) + " -> using OpenRouter " + OR_MODEL);
+    }
   }
+  return await askOpenRouter(messages, system, WEB_ENABLED);
 }
 
 // ---- the model call, same shape as the Crown backend uses ----
