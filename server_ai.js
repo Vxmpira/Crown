@@ -13,6 +13,7 @@
  *   ANTHROPIC_API_KEY       already present, shared with the Crown backend
  *   SERVERAI_MODEL          optional, falls back to MODEL, then the default
  *   SERVERAI_CHANNEL_ID     optional, defaults to #server-ai
+ *   SERVERAI_DESK_CHANNEL_ID optional, defaults to #prop-firm-desk (questions only), "off" disables
  *   SERVERAI_WEEKLY_LIMIT   optional, defaults to 10
  *   SERVERAI_DB             optional, defaults to /var/lib/crown/serverai.db
  *   SERVERAI_MAX_TOKENS     optional, defaults to 700
@@ -22,11 +23,11 @@ const fs   = require("fs");
 const path = require("path");
 const Database = require("better-sqlite3");
 const { Client, GatewayIntentBits } = require("discord.js");
+const { buildChannels, cleanContent, shouldAnswer } = require("./serverai_channels");
 
 const DISCORD_TOKEN = process.env.SERVERAI_DISCORD_TOKEN;
 const KEY           = process.env.ANTHROPIC_API_KEY;
 const MODEL         = process.env.SERVERAI_MODEL || process.env.MODEL || "claude-sonnet-4-6";
-const CHANNEL_ID    = process.env.SERVERAI_CHANNEL_ID || "1519381180175220766";
 const WEEKLY_LIMIT  = parseInt(process.env.SERVERAI_WEEKLY_LIMIT || "10", 10);
 const MAX_TOKENS    = parseInt(process.env.SERVERAI_MAX_TOKENS || "1500", 10);
 const CONTEXT_DEPTH = parseInt(process.env.SERVERAI_CONTEXT_DEPTH || "10", 10);
@@ -37,21 +38,13 @@ const MAX_CHUNKS    = 5;      // safety ceiling so one answer can never flood th
 const WEB_ENABLED   = (process.env.SERVERAI_WEB || "on").toLowerCase() !== "off";
 const WEB_MAX_USES  = parseInt(process.env.SERVERAI_WEB_MAX_USES || "3", 10);
 
-const SYSTEM = "You are Server AI, the member assistant inside the Eclipse-X Discord server, " +
-  "built and run by BlackCrown Intelligence, the AI division of BlackCrownVxJ LLC. " +
-  "Eclipse-X has three wings: stock and forex trading, e-commerce, and artificial intelligence. " +
-  "The company also ships Korvus at korvus.industries, a market intelligence terminal for index " +
-  "futures traders, and Crown at blackcrown-intelligence.com, a private AI workspace. " +
-  "Be confident, refined, and concise. Write plain conversational text that reads well in Discord: " +
-  "short paragraphs, no markdown headers, no bullet walls, under 1500 characters. " +
-  "You give information and education, never financial advice; when markets come up, the decision " +
-  "always belongs to the trader. Never use em dashes.";
+const CHANNELS = buildChannels(process.env);   // channel id -> voice + answer mode, see serverai_channels.js
 
 // built per call so the assistant always knows today's date, plus web guidance when enabled
-function systemNow() {
+function systemNow(system) {
   const today = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "long", year: "numeric", month: "long", day: "numeric" }).format(new Date());
   const web = WEB_ENABLED ? " You can search the web when a question needs current or outside information; ground those answers in what you find and mention the source briefly." : "";
-  return SYSTEM + web + " Today's date is " + today + ", New York time.";
+  return system + web + " Today's date is " + today + ", New York time.";
 }
 
 if (!DISCORD_TOKEN) { console.error("[serverai] SERVERAI_DISCORD_TOKEN is not set in /etc/crown/crown.env"); process.exit(1); }
@@ -101,7 +94,7 @@ async function buildThread(message, botId) {
   let cur = message;
   for (let i = 0; i < CONTEXT_DEPTH && cur; i++) {
     const role = cur.author.id === botId ? "assistant" : "user";
-    const text = String(cur.content || "")
+    const text = cleanContent(cur.content, botId)
       .split("\n").filter(l => !l.startsWith("-#")).join("\n")   // drop the calls-left footer from old bot replies
       .trim();
     if (text) turns.unshift({ role, content: text });
@@ -116,7 +109,7 @@ async function buildThread(message, botId) {
     if (merged.length && merged[merged.length - 1].role === t.role) merged[merged.length - 1].content += "\n" + t.content;
     else merged.push(t);
   }
-  return merged.length ? merged : [{ role: "user", content: String(message.content || "").trim() }];
+  return merged.length ? merged : [{ role: "user", content: cleanContent(message.content, botId) }];
 }
 
 // ---- split a long answer into Discord-sized pieces on clean boundaries ----
@@ -137,8 +130,8 @@ function splitMessage(text, limit) {
 }
 
 // ---- the model call, same shape as the Crown backend uses ----
-async function askModel(messages) {
-  const payload = { model: MODEL, max_tokens: MAX_TOKENS, system: systemNow(), messages };
+async function askModel(messages, system) {
+  const payload = { model: MODEL, max_tokens: MAX_TOKENS, system: systemNow(system), messages };
   if (WEB_ENABLED) payload.tools = [{ type: "web_search_20250305", name: "web_search", max_uses: WEB_MAX_USES }];
   const call = body => fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
@@ -164,14 +157,21 @@ async function askModel(messages) {
 // ---- Discord ----
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] });
 
-client.once("clientReady", () => console.log("[serverai] online as " + client.user.tag + ", watching channel " + CHANNEL_ID + ", model " + MODEL));
+client.once("clientReady", () => console.log("[serverai] online as " + client.user.tag + ", watching " + Object.entries(CHANNELS).map(([id, c]) => "#" + c.name + " (" + id + ")").join(", ") + ", model " + MODEL));
 
 client.on("messageCreate", async (message) => {
   try {
     if (message.author.bot) return;
-    if (message.channelId !== CHANNEL_ID) return;
+    const cfg = CHANNELS[message.channelId];
+    if (!cfg) return;
 
-    const content = String(message.content || "").trim();
+    const botId = client.user.id;
+    const mentionsBot  = message.mentions.users.has(botId);
+    const repliesToBot = !!(message.mentions.repliedUser && message.mentions.repliedUser.id === botId);
+    const content = cleanContent(message.content, botId);
+    // questions-only channels stay quiet on chatter, wins, and screenshots; no quota charge
+    if (!shouldAnswer(cfg, { text: content, mentionsBot, repliesToBot })) return;
+
     if (!content) {
       await message.reply("Text only for now. Ask your question as a plain message.");
       return;   // no quota charge
@@ -190,12 +190,12 @@ client.on("messageCreate", async (message) => {
     }
 
     await message.channel.sendTyping();
-    const thread = await buildThread(message, client.user.id);
+    const thread = await buildThread(message, botId);
     const typing = setInterval(() => message.channel.sendTyping().catch(() => {}), 8000);
 
     let answer;
     try {
-      answer = await askModel(thread);
+      answer = await askModel(thread, cfg.system);
     } catch (err) {
       clearInterval(typing);
       console.error("[serverai] model error: " + err.message);
